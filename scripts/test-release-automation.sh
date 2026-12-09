@@ -49,7 +49,7 @@ if [ "$(grep -c 'mlugg/setup-zig@v2.2.1' "$workflow")" -ne 2 ]; then
 fi
 
 ci_workflow_text="$(sed -n '1,220p' "$project_root/.github/workflows/ci.yml")"
-assert_contains "$ci_workflow_text" "runs-on: macos-14"
+assert_contains "$ci_workflow_text" "runs-on: macos-15"
 assert_contains "$ci_workflow_text" "mlugg/setup-zig@v2.2.1"
 assert_contains "$ci_workflow_text" "scripts/release-macos.sh"
 
