@@ -47,6 +47,7 @@ pub fn main() !void {
     try testCcHookWorktreeIsolationPassthrough(allocator, janitor_exe);
     try testTrivialExitSkipsGraceWindow(allocator, janitor_exe);
     try testNormalExit(allocator, janitor_exe);
+    try testChildExitObservedUnderProcessTableContention(allocator, janitor_exe);
     try testWatchPathKillsProcessGroup(allocator, janitor_exe);
     try testWatchPidKillsProcessGroup(allocator, janitor_exe);
     try testSignalKillsProcessGroup(allocator, janitor_exe);
@@ -540,6 +541,112 @@ fn testNormalExit(allocator: std.mem.Allocator, janitor_exe: []const u8) !void {
 
     const term = try child.spawnAndWait();
     try expectExited(term, 7, "normal child exit status is propagated");
+}
+
+// XNU announces a child's exit (NOTE_EXIT) before the child becomes waitable,
+// and the exiting child needs the process-list lock to finish that step.
+// Threads that keep enumerating the process table hold that lock often enough
+// that a supervisor which waits only for the one-shot NOTE_EXIT misses the
+// exit in several percent of runs and never returns. Each run's child leaves a
+// live descendant in its group and exits 3, so a run passes only when Janitor
+// returns promptly with the child's status after draining that descendant.
+fn testChildExitObservedUnderProcessTableContention(
+    allocator: std.mem.Allocator,
+    janitor_exe: []const u8,
+) !void {
+    if (builtin.os.tag != .macos) return;
+
+    const run_count = 128;
+    const concurrent_runs = 16;
+    const run_timeout_ms: u64 = 5000;
+    const enumerator_count = 4;
+    comptime std.debug.assert(run_count % concurrent_runs == 0);
+
+    var sandbox = try Sandbox.init(allocator, "contention");
+    defer sandbox.deinit();
+    var pid_paths: [concurrent_runs][]const u8 = undefined;
+    for (&pid_paths, 0..) |*pid_path, slot| {
+        pid_path.* = try std.fmt.allocPrint(allocator, "{s}/descendant-{d}.pid", .{ sandbox.root, slot });
+    }
+    defer for (pid_paths) |pid_path| allocator.free(pid_path);
+
+    var load: ProcessTableLoad = .{};
+    var enumerators: [enumerator_count]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        load.stop.store(true, .release);
+        for (enumerators[0..started]) |thread| thread.join();
+    }
+    while (started < enumerator_count) : (started += 1) {
+        enumerators[started] = try std.Thread.spawn(.{}, enumerateProcessTable, .{&load});
+    }
+
+    const context = "child with a descendant under process-table contention";
+    var batch: usize = 0;
+    while (batch < run_count / concurrent_runs) : (batch += 1) {
+        var janitors: [concurrent_runs]std.process.Child = undefined;
+        var spawned: usize = 0;
+        var waited: usize = 0;
+        errdefer for (janitors[waited..spawned]) |*janitor| {
+            _ = reapFixtureJanitor(janitor);
+        };
+        while (spawned < concurrent_runs) : (spawned += 1) {
+            std.fs.cwd().deleteFile(pid_paths[spawned]) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            janitors[spawned] = std.process.Child.init(&.{
+                janitor_exe,
+                "--",
+                "sh",
+                "-c",
+                "sleep 30 & echo $! > \"$0\"; exit 3",
+                pid_paths[spawned],
+            }, allocator);
+            janitors[spawned].stdin_behavior = .Ignore;
+            janitors[spawned].stdout_behavior = .Ignore;
+            janitors[spawned].stderr_behavior = .Ignore;
+            try janitors[spawned].spawn();
+        }
+        while (waited < spawned) {
+            const term = try waitForChildTerm(&janitors[waited], run_timeout_ms, context);
+            const slot = waited;
+            waited += 1;
+            try expectExited(term, 3, context);
+            const descendant = try waitForPidFile(pid_paths[slot], fixture_timeout_ms);
+            try waitForProcessGone(descendant, fixture_timeout_ms);
+        }
+    }
+
+    // Runs without the contention prove nothing about the race.
+    const failure = load.failure.load(.acquire);
+    if (failure != .SUCCESS) {
+        std.debug.print("{s}: process-table enumeration failed: {s}\n", .{ context, @tagName(failure) });
+        return error.ProcessTableEnumerationFailed;
+    }
+}
+
+const ProcessTableLoad = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    /// The first enumeration failure; SUCCESS while every read succeeds.
+    failure: std.atomic.Value(posix.E) = .init(.SUCCESS),
+};
+
+fn enumerateProcessTable(load: *ProcessTableLoad) void {
+    // CTL_KERN, KERN_PROC, KERN_PROC_ALL from <sys/sysctl.h>.
+    const mib = [_]c_int{ 1, 14, 0 };
+    const buffer = std.heap.page_allocator.alloc(u8, 16 << 20) catch |err| {
+        std.debug.panic("process-table buffer unavailable: {s}", .{@errorName(err)});
+    };
+    defer std.heap.page_allocator.free(buffer);
+    while (!load.stop.load(.acquire)) {
+        var length = buffer.len;
+        const rc = std.c.sysctl(&mib, mib.len, buffer.ptr, &length, null, 0);
+        if (rc != 0) {
+            _ = load.failure.cmpxchgStrong(.SUCCESS, posix.errno(rc), .acq_rel, .acquire);
+            return;
+        }
+    }
 }
 
 // A held WNOWAIT zombie reserves the original PGID on Linux/Darwin, but it is
@@ -1071,7 +1178,15 @@ fn waitForChildTerm(
     const deadline_ns = deadlineAfterMs(timeout_ms);
     while (monotonicNowNs() < deadline_ns) {
         const result = posix.waitpid(child.id, posix.W.NOHANG);
-        if (result.pid != 0) return childTermFromWaitStatus(result.status);
+        if (result.pid != 0) {
+            // Child.wait would close the spawn-status pipe. The child has
+            // exited, so its status already reports any spawn failure.
+            if (child.err_pipe) |spawn_status_pipe| {
+                posix.close(spawn_status_pipe);
+                child.err_pipe = null;
+            }
+            return childTermFromWaitStatus(result.status);
+        }
         std.Thread.sleep(20 * std.time.ns_per_ms);
     }
 

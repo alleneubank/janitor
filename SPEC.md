@@ -368,6 +368,11 @@ the original child process group.
   the teardown grace window or emit diagnostics.
 - REQ-JANITOR-010, REQ-JANITOR-011, REQ-JANITOR-012: `src/root.zig` watcher
   backend selection, plus native and cross-target builds.
+- REQ-JANITOR-009, REQ-JANITOR-010: `src/e2e.zig`
+  `testChildExitObservedUnderProcessTableContention` (macOS), which fails
+  when a kqueue supervisor misses a child exit announced before the child is
+  waitable; `src/root.zig` test "Darwin stop reports leave the child running
+  and terminal reports keep their status".
 - REQ-JANITOR-013: `src/e2e.zig` `testInteractiveForegroundHandoff`.
 - REQ-RELEASE-001, REQ-RELEASE-002, REQ-RELEASE-003, REQ-RELEASE-004:
   `scripts/release-macos.sh`, `sh -n scripts/release-macos.sh`, and

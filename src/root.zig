@@ -998,7 +998,7 @@ fn observeChildDarwin(child_pid: posix.pid_t) ?u8 {
             .fatal => waitidUnexpectedErrno(errno_code),
         }
         if (info.signo == 0) return null;
-        return childStatusFromSiginfo(info.code, info.status);
+        return darwinStatusFromSiginfo(info.code, info.status);
     }
 }
 
@@ -1060,6 +1060,16 @@ fn childStatusFromSiginfo(code: c_int, status: c_int) u8 {
             .{code},
         ),
         .unexpected => std.debug.panic("waitid reported unknown CLD code {d}", .{code}),
+    };
+}
+
+/// Darwin's `waitid` reports a stopped child as CLD_STOPPED even when only
+/// WEXITED is requested. A stopped child has not exited, so stop states mean
+/// the child is still running; every other code keeps the POSIX meaning.
+fn darwinStatusFromSiginfo(code: c_int, status: c_int) ?u8 {
+    return switch (childExitCodeFromSiginfo(code)) {
+        .stopped, .trapped => null,
+        .exited, .killed, .dumped, .continued, .unexpected => childStatusFromSiginfo(code, status),
     };
 }
 
@@ -1291,6 +1301,7 @@ const KqueueWatcher = struct {
         signal = 3,
         path = 4,
         watched = 5,
+        child_status = 6,
     };
 
     fn init(
@@ -1308,6 +1319,23 @@ const KqueueWatcher = struct {
             error.ProcessNotFound => watcher.pending.put(.parent_exited),
             else => return err,
         };
+        // XNU posts NOTE_EXIT before the exiting child becomes waitable, and
+        // the one-shot knote never fires again, so a WNOHANG probe answering
+        // that wakeup can still see a running child. The kernel posts SIGCHLD
+        // to the parent only after the child is waitable, and records it for
+        // EVFILT_SIGNAL even while SIGCHLD is ignored. Registering it before
+        // the child's NOTE_EXIT means every exit that the probe misses is
+        // followed by another child event, including an exit already under
+        // way when NOTE_EXIT registration fails with ProcessNotFound.
+        if (comptime builtin.os.tag.isDarwin()) {
+            try watcher.addKevent(
+                posix.SIG.CHLD,
+                std.c.EVFILT.SIGNAL,
+                0,
+                @intFromEnum(EventId.child_status),
+                std.c.EV.ADD | std.c.EV.ENABLE,
+            );
+        }
         watcher.addProc(child_pid, .child) catch |err| switch (err) {
             error.ProcessNotFound => watcher.pending.put(.child_exited),
             else => return err,
@@ -1357,7 +1385,7 @@ const KqueueWatcher = struct {
         const event = events[0];
         return switch (@as(EventId, @enumFromInt(event.udata))) {
             .parent => .parent_exited,
-            .child => .child_exited,
+            .child, .child_status => .child_exited,
             .signal => .{ .signal = @intCast(event.ident) },
             .path => .path_missing,
             .watched => .watched_pid_exited,
@@ -1823,6 +1851,15 @@ test "waitid error and CLD seams classify only factual running and terminal stat
         .{ .raw = 99, .expected = .unexpected },
     };
     for (cases) |case| try std.testing.expectEqual(case.expected, childExitCodeFromSiginfo(case.raw));
+}
+
+test "Darwin stop reports leave the child running and terminal reports keep their status" {
+    // CLD_STOPPED with SIGSTOP, as Darwin reports a stopped child to WEXITED.
+    try std.testing.expectEqual(@as(?u8, null), darwinStatusFromSiginfo(5, 17));
+    try std.testing.expectEqual(@as(?u8, null), darwinStatusFromSiginfo(4, 5));
+    try std.testing.expectEqual(@as(?u8, 4), darwinStatusFromSiginfo(1, 4));
+    try std.testing.expectEqual(@as(?u8, 137), darwinStatusFromSiginfo(2, 9));
+    try std.testing.expectEqual(@as(?u8, 134), darwinStatusFromSiginfo(3, 6));
 }
 
 test "resweep publication allocation failure leaves drain set valid" {
