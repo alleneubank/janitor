@@ -1535,22 +1535,102 @@ test "native current-process target liveness uses retained linux handle" {
     return error.TestUnexpectedResult;
 }
 
+/// A process whose own and parent BSD records were both readable. The test
+/// reads these straight from libproc so its oracle does not share capture's
+/// enumeration or binding code.
+const ReadableBinding = struct {
+    pid: c_int,
+    start_tvsec: u64,
+    start_tvusec: u64,
+    ppid: u32,
+    parent_start_tvsec: u64,
+    parent_start_tvusec: u64,
+};
+
+fn readBsdInfoForTest(pid: c_int) ?ProcBsdInfo {
+    var info: ProcBsdInfo = undefined;
+    const returned = proc_pidinfo(pid, proc_pidtbsdinfo, 0, @ptrCast(&info), @sizeOf(ProcBsdInfo));
+    if (returned != @sizeOf(ProcBsdInfo)) return null;
+    if (info.pid != @as(u32, @intCast(pid))) return null;
+    return info;
+}
+
+fn readBindingForTest(pid: c_int) ?ReadableBinding {
+    const info = readBsdInfoForTest(pid) orelse return null;
+    var binding: ReadableBinding = .{
+        .pid = pid,
+        .start_tvsec = info.start_tvsec,
+        .start_tvusec = info.start_tvusec,
+        .ppid = info.ppid,
+        .parent_start_tvsec = 0,
+        .parent_start_tvusec = 0,
+    };
+    if (info.ppid == 0) return binding;
+    const parent = readBsdInfoForTest(@intCast(info.ppid)) orelse return null;
+    binding.parent_start_tvsec = parent.start_tvsec;
+    binding.parent_start_tvusec = parent.start_tvusec;
+    return binding;
+}
+
+fn readableBindingsForTest(allocator: std.mem.Allocator) ![]ReadableBinding {
+    const sizing_count = proc_listallpids(null, 0);
+    if (sizing_count <= 0) return error.TestUnexpectedResult;
+    const capacity = @as(usize, @intCast(sizing_count)) + 64;
+    const pids = try allocator.alloc(c_int, capacity);
+    defer allocator.free(pids);
+    const listed_count = proc_listallpids(@ptrCast(pids.ptr), @intCast(capacity * @sizeOf(c_int)));
+    if (listed_count <= 0) return error.TestUnexpectedResult;
+
+    var bindings = std.ArrayList(ReadableBinding).empty;
+    errdefer bindings.deinit(allocator);
+    for (pids[0..@min(capacity, @as(usize, @intCast(listed_count)))]) |pid| {
+        if (pid <= 0) continue;
+        const binding = readBindingForTest(pid) orelse continue;
+        try bindings.append(allocator, binding);
+    }
+    return bindings.toOwnedSlice(allocator);
+}
+
+fn snapshotHoldsForTest(snapshot: Snapshot, binding: ReadableBinding) bool {
+    for (snapshot.targets) |target| {
+        const record = target.record();
+        if (record.identity.pid != binding.pid) continue;
+        return record.ppid == @as(posix.pid_t, @intCast(binding.ppid));
+    }
+    return false;
+}
+
 test "native current-process identity captures and revalidates on macos" {
     if (builtin.os.tag != .macos) return;
+    const allocator = std.testing.allocator;
     const identity = captureIdentity(std.c.getpid()) orelse return error.TestUnexpectedResult;
     const current = captureIdentity(identity.pid) orelse return error.TestUnexpectedResult;
     try std.testing.expect(current.eql(identity));
-    var snapshot = try captureAll(std.testing.allocator);
-    defer snapshot.deinit(std.testing.allocator);
+
+    const readable_before = try readableBindingsForTest(allocator);
+    defer allocator.free(readable_before);
+    var snapshot = try captureAll(allocator);
+    defer snapshot.deinit(allocator);
     var found = false;
     for (snapshot.targets) |target| {
         if (target.record().identity.eql(identity)) found = true;
     }
     try std.testing.expect(found);
 
-    // A fresh count is allowed to race, but a snapshot smaller by the former
-    // count/byte double division (roughly 1/16 coverage) must fail loudly.
-    const fresh_count = proc_listallpids(null, 0);
-    try std.testing.expect(fresh_count > 0);
-    try std.testing.expect(snapshot.targets.len * 4 >= @as(usize, @intCast(fresh_count)));
+    // A process whose own and parent records read the same before and after
+    // the snapshot was readable throughout it, so the snapshot must hold it.
+    // Processes whose records macOS withholds, such as most children of
+    // launchd, are outside capture's contract and outside this oracle.
+    var stable_count: usize = 0;
+    var missed_count: usize = 0;
+    for (readable_before) |binding| {
+        const after = readBindingForTest(binding.pid) orelse continue;
+        if (!std.meta.eql(after, binding)) continue;
+        stable_count += 1;
+        if (snapshotHoldsForTest(snapshot, binding)) continue;
+        missed_count += 1;
+        std.debug.print("snapshot missed readable pid {d} (parent {d})\n", .{ binding.pid, binding.ppid });
+    }
+    try std.testing.expect(stable_count > 0);
+    try std.testing.expectEqual(@as(usize, 0), missed_count);
 }
