@@ -219,7 +219,7 @@ pub fn decide(input: PreToolUse, config: HookConfig) Decision {
     if (!config.enabled) return .passthrough;
     if (isAlreadyWrapped(input.command)) return .passthrough;
     if (matchesSkip(input.command, config.skip_patterns.values)) return .passthrough;
-    if (matchesSkip(input.command, config.deny_patterns.values)) return .passthrough;
+    if (matchesLeadingCommand(input.command, config.deny_patterns.values)) return .passthrough;
     if (config.wrap_mode == .background_only and !input.run_in_background) return .passthrough;
     return .wrap;
 }
@@ -275,7 +275,73 @@ fn parseWorktreeStateLine(allocator: std.mem.Allocator, line: []const u8) Worktr
     };
 }
 
+/// A skip pattern names a command that is trivial in its entirety, so a
+/// command passes through only when every simple command it runs (split on
+/// `;`, `&&`, `||`, `|`, `&`, and newlines outside quotes) matches a pattern.
+/// A command that runs a nested command (subshell, `$(...)`, backticks,
+/// process substitution) never matches: its inner commands are not examined.
 pub fn matchesSkip(command: []const u8, patterns: []const []const u8) bool {
+    var matched_segments: usize = 0;
+    var segment_start: usize = 0;
+    var quote: enum { none, single, double } = .none;
+    var i: usize = 0;
+    while (i < command.len) : (i += 1) {
+        const byte = command[i];
+        switch (quote) {
+            .single => {
+                if (byte == '\'') quote = .none;
+                continue;
+            },
+            .double => switch (byte) {
+                '\\' => i += 1,
+                '"' => quote = .none,
+                '`' => return false,
+                '$' => if (i + 1 < command.len and command[i + 1] == '(') return false,
+                else => {},
+            },
+            .none => switch (byte) {
+                '\\' => i += 1,
+                '\'' => quote = .single,
+                '"' => quote = .double,
+                '`', '(', ')' => return false,
+                ';', '\n', '|', '&' => if (isCommandSeparator(command, i)) {
+                    const segment = command[segment_start..i];
+                    segment_start = i + 1;
+                    if (isBlank(segment)) continue;
+                    if (!matchesLeadingCommand(segment, patterns)) return false;
+                    matched_segments += 1;
+                },
+                else => {},
+            },
+        }
+    }
+    // An unterminated quote is a shell syntax error, not a trivial command.
+    if (quote != .none) return false;
+    std.debug.assert(segment_start <= command.len);
+    const last_segment = command[segment_start..];
+    if (!isBlank(last_segment)) {
+        if (!matchesLeadingCommand(last_segment, patterns)) return false;
+        matched_segments += 1;
+    }
+    return matched_segments > 0;
+}
+
+/// `&` in `>&`, `<&`, and `&>` is part of a redirection, not a separator.
+fn isCommandSeparator(command: []const u8, index: usize) bool {
+    std.debug.assert(index < command.len);
+    if (command[index] != '&') return true;
+    const follows_redirect = index > 0 and (command[index - 1] == '>' or command[index - 1] == '<');
+    const precedes_redirect = index + 1 < command.len and command[index + 1] == '>';
+    return !(follows_redirect or precedes_redirect);
+}
+
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
+/// Matches a pattern against the start of `command` only: a single-word
+/// pattern against the first word, a multi-word pattern as a word prefix.
+fn matchesLeadingCommand(command: []const u8, patterns: []const []const u8) bool {
     const normalized = stripLeadingEnvAssignments(command);
     for (patterns) |pattern| {
         const trimmed_pattern = std.mem.trim(u8, pattern, " \t\r\n");
@@ -726,6 +792,42 @@ test "matchesSkip handles first tokens and multi-word prefixes" {
     try std.testing.expect(!matchesSkip("git push", default_skip_patterns[0..]));
 }
 
+test "matchesSkip passes a compound command through only when every segment is skip-listed" {
+    const cases = [_]struct { command: []const u8, skipped: bool }{
+        .{ .command = "ls", .skipped = true },
+        .{ .command = "cd /tmp", .skipped = true },
+        .{ .command = "ls; pwd", .skipped = true },
+        .{ .command = "cd /tmp && git status --short", .skipped = true },
+        .{ .command = "echo 'a && yarn dev; (x)'", .skipped = true },
+        .{ .command = "ls -la 2>&1 | cat", .skipped = true },
+        .{ .command = "yarn dev", .skipped = false },
+        .{ .command = "ls; npm run build", .skipped = false },
+        .{ .command = "ls ; npm run build", .skipped = false },
+        .{ .command = "cd /tmp && yarn dev", .skipped = false },
+        .{ .command = "echo starting && yarn dev", .skipped = false },
+        .{ .command = "cd /srv && ./long-running-server", .skipped = false },
+        .{ .command = "git log && yarn dev", .skipped = false },
+        .{ .command = "ls || yarn dev", .skipped = false },
+        .{ .command = "cat log | yarn dev", .skipped = false },
+        .{ .command = "cd /tmp\nyarn dev", .skipped = false },
+        .{ .command = "ls & yarn dev", .skipped = false },
+        .{ .command = "cd /tmp && (yarn dev)", .skipped = false },
+        .{ .command = "echo $(yarn dev)", .skipped = false },
+        .{ .command = "echo \"$(yarn dev)\"", .skipped = false },
+        .{ .command = "echo `yarn dev`", .skipped = false },
+        .{ .command = "cat <(yarn dev)", .skipped = false },
+    };
+    var mismatches: usize = 0;
+    for (cases) |case| {
+        const skipped = matchesSkip(case.command, default_skip_patterns[0..]);
+        if (skipped != case.skipped) {
+            std.debug.print("expected skipped={} for {f}\n", .{ case.skipped, std.zig.fmtString(case.command) });
+            mismatches += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+}
+
 test "singleQuoteEscape preserves shell metacharacters" {
     const allocator = std.testing.allocator;
     const escaped = try singleQuoteEscape(allocator, "echo 'hi' && date | cat; echo $(whoami)");
@@ -900,7 +1002,7 @@ test "parseConfig reads env values" {
     try std.testing.expectEqual(WrapMode.background_only, config.wrap_mode);
     try std.testing.expectEqualStrings("zsh", config.shell);
     try std.testing.expect(matchesSkip("git branch --show-current", config.skip_patterns.values));
-    try std.testing.expect(matchesSkip("vim file", config.deny_patterns.values));
+    try std.testing.expect(matchesLeadingCommand("vim file", config.deny_patterns.values));
 }
 
 test "worktreeStateFromTranscript reports the latest worktree-state record" {
