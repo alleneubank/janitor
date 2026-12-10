@@ -67,7 +67,7 @@ your shell profile or project environment.
 | `JANITOR_CC_GRACE_MS` | `1500` | `SIGTERM`→`SIGKILL` grace window (ms). |
 | `JANITOR_CC_WRAP_MODE` | `all` | `all` wraps every command; `background-only` wraps only `run_in_background` commands. |
 | `JANITOR_CC_SHELL` | `bash` | Shell used for `-c` to re-run your command. |
-| `JANITOR_CC_SKIP_PATTERNS` | read-only/trivial set | Comma-separated command prefixes to skip. Default skips `ls`, `cat`, `pwd`, `echo`, `which`, `cd`, `git status`, `git log`, `git diff`, `git show`. |
+| `JANITOR_CC_SKIP_PATTERNS` | read-only/trivial set | Comma-separated command prefixes to skip. Default skips `ls`, `cat`, `pwd`, `echo`, `which`, `cd`, `git status`, `git log`, `git diff`, `git show`. A compound command (`&&`, `\|\|`, `;`, `\|`, `&`, newline) is skipped only when every command in it matches; one with a subshell, `$(...)`, backticks, or process substitution is always wrapped. |
 | `JANITOR_CC_DENY_PATTERNS` | _(empty)_ | Comma-separated command prefixes to never wrap. |
 
 Read-only/trivial commands and commands that already start with `janitor` are
