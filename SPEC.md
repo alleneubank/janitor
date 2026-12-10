@@ -169,6 +169,14 @@ the original child process group.
   DragonFly, observing child exit reaps the group leader; Janitor then latches
   numeric group signaling off rather than risk a recycled PGID, accepting any
   remaining group cleanup breadth it can no longer safely provide.
+- **REQ-JANITOR-027**: When teardown starts, Janitor writes one line to standard
+  error naming its cause before any other teardown diagnostic:
+  `janitor: teardown trigger=<trigger> <subject>`, where the trigger and
+  subject are `parent-exit original_parent=<pid> current_parent=<pid>`,
+  `watch-pid pid=<pid>`, `watch-path path="<escaped path>"`,
+  `signal signal=<TERM|INT|HUP>`, or `child-exit pid=<child pid>` when the
+  direct child exits while its group still has members. A run that ends
+  without teardown writes no such line.
 - **REQ-RELEASE-001**: The repository provides a local macOS release script that
   builds `ReleaseSafe`, applies a credential-free ad-hoc signature, packages
   README and LICENSE beside the binary, extracts the archive, and verifies the
@@ -358,6 +366,13 @@ the original child process group.
   `src/e2e.zig` `testParentDeathKillsProcessGroup`.
 - REQ-JANITOR-014: `src/root.zig` parse tests, `src/e2e.zig`
   `testWatchPidKillsProcessGroup`.
+- REQ-JANITOR-027: compiled-binary `src/e2e.zig`
+  `testWatchPathKillsProcessGroup`, `testWatchPidKillsProcessGroup`,
+  `testParentDeathKillsProcessGroup`, and `testSignalKillsProcessGroup` (TERM,
+  INT, HUP) each require exactly one trigger line naming the trigger and its
+  subject; `testTrivialExitSkipsGraceWindow` requires empty standard error when
+  no teardown runs; `src/root.zig` `teardown trigger line keeps an escaped path
+  and the child-exit subject on one line each`.
 - REQ-JANITOR-015: `src/root.zig` `versionLine` test, `src/e2e.zig`
   `testVersionCommand`.
 - REQ-JANITOR-016: `src/check_plugin_version.zig` and `zig build

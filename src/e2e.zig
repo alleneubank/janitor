@@ -50,7 +50,9 @@ pub fn main() !void {
     try testChildExitObservedUnderProcessTableContention(allocator, janitor_exe);
     try testWatchPathKillsProcessGroup(allocator, janitor_exe);
     try testWatchPidKillsProcessGroup(allocator, janitor_exe);
-    try testSignalKillsProcessGroup(allocator, janitor_exe);
+    try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.TERM, "TERM");
+    try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.INT, "INT");
+    try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.HUP, "HUP");
     try testParentDeathKillsProcessGroup(allocator, janitor_exe);
     try testInteractiveForegroundHandoff(allocator, janitor_exe);
     try testWatchPathDetachedDescendant(allocator, janitor_exe, e2e_exe, false);
@@ -705,15 +707,25 @@ fn testWatchPathKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []c
     }, allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Inherit;
+    child.stderr_behavior = .Pipe;
     try child.spawn();
 
     const stubborn_pid = try waitForPidFile(child_pid_path, 2000);
     try std.fs.cwd().deleteFile(watch_path);
 
+    const stderr = try readChildStderr(allocator, &child);
+    defer allocator.free(stderr);
     const term = try child.wait();
     try expectExitedAny(term, "watch-path teardown exits instead of hanging");
     try waitForProcessGone(stubborn_pid, 3000);
+
+    const expected = try std.fmt.allocPrint(
+        allocator,
+        "janitor: teardown trigger=watch-path path=\"{s}\"\n",
+        .{watch_path},
+    );
+    defer allocator.free(expected);
+    try expectTeardownTrigger(stderr, expected);
 }
 
 fn testWatchPidKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []const u8) !void {
@@ -747,7 +759,8 @@ fn testWatchPidKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []co
         }
     }
 
-    const doomed_pid_arg = try std.fmt.allocPrint(allocator, "{d}", .{doomed.id});
+    const doomed_pid = doomed.id;
+    const doomed_pid_arg = try std.fmt.allocPrint(allocator, "{d}", .{doomed_pid});
     defer allocator.free(doomed_pid_arg);
 
     var child = std.process.Child.init(&.{
@@ -764,16 +777,26 @@ fn testWatchPidKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []co
     }, allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Inherit;
+    child.stderr_behavior = .Pipe;
     try child.spawn();
 
     const stubborn_pid = try waitForPidFile(child_pid_path, 2000);
     try posix.kill(doomed.id, posix.SIG.TERM);
 
+    const stderr = try readChildStderr(allocator, &child);
+    defer allocator.free(stderr);
     try expectExitedAny(try child.wait(), "watch-pid teardown exits instead of hanging");
     _ = try doomed.wait();
     doomed_reaped = true;
     try waitForProcessGone(stubborn_pid, 3000);
+
+    const expected = try std.fmt.allocPrint(
+        allocator,
+        "janitor: teardown trigger=watch-pid pid={d}\n",
+        .{doomed_pid},
+    );
+    defer allocator.free(expected);
+    try expectTeardownTrigger(stderr, expected);
 }
 
 fn testParentDeathKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []const u8) !void {
@@ -782,6 +805,7 @@ fn testParentDeathKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: [
 
     const child_pid_path = try sandbox.path("child.pid");
     const janitor_pid_path = try sandbox.path("janitor.pid");
+    const janitor_stderr_path = try sandbox.path("janitor.stderr");
     const stubborn_script = try sandbox.writeScript("stubborn.sh",
         \\trap "" TERM
         \\while :; do sleep 1; done
@@ -794,27 +818,46 @@ fn testParentDeathKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: [
         \\
     , sandbox, "runner.sh", .{ stubborn_script, child_pid_path });
     const parent_script = try Sandbox.writeScriptFmt(
-        \\"{s}" --grace-ms 150 --poll-ms 20 -- sh "{s}" &
+        \\"{s}" --grace-ms 150 --poll-ms 20 -- sh "{s}" 2> "{s}" &
         \\echo $! > "{s}"
         \\sleep 1
         \\exit 0
         \\
-    , sandbox, "parent.sh", .{ janitor_exe, runner_script, janitor_pid_path });
+    , sandbox, "parent.sh", .{ janitor_exe, runner_script, janitor_stderr_path, janitor_pid_path });
 
     var parent = std.process.Child.init(&.{ "sh", parent_script }, allocator);
     parent.stdin_behavior = .Ignore;
     parent.stdout_behavior = .Ignore;
     parent.stderr_behavior = .Inherit;
-    try expectExited(try parent.spawnAndWait(), 0, "launcher parent exits normally");
+    try parent.spawn();
+    const original_parent = parent.id;
+    try expectExited(try parent.wait(), 0, "launcher parent exits normally");
 
     const janitor_pid = try waitForPidFile(janitor_pid_path, 2000);
     const stubborn_pid = try waitForPidFile(child_pid_path, 2000);
     try waitForProcessGone(janitor_pid, 3000);
     try waitForProcessGone(stubborn_pid, 3000);
+
+    const stderr = try std.fs.cwd().readFileAlloc(allocator, janitor_stderr_path, 64 * 1024);
+    defer allocator.free(stderr);
+    const expected_prefix = try std.fmt.allocPrint(
+        allocator,
+        "janitor: teardown trigger=parent-exit original_parent={d} current_parent=",
+        .{original_parent},
+    );
+    defer allocator.free(expected_prefix);
+    try expectTeardownTrigger(stderr, expected_prefix);
 }
 
-fn testSignalKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []const u8) !void {
-    var sandbox = try Sandbox.init(allocator, "signal");
+fn testSignalKillsProcessGroup(
+    allocator: std.mem.Allocator,
+    janitor_exe: []const u8,
+    signal: u8,
+    signal_name: []const u8,
+) !void {
+    const sandbox_name = try std.fmt.allocPrint(allocator, "signal-{s}", .{signal_name});
+    defer allocator.free(sandbox_name);
+    var sandbox = try Sandbox.init(allocator, sandbox_name);
     defer sandbox.deinit();
 
     const child_pid_path = try sandbox.path("child.pid");
@@ -842,13 +885,47 @@ fn testSignalKillsProcessGroup(allocator: std.mem.Allocator, janitor_exe: []cons
     }, allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Inherit;
+    child.stderr_behavior = .Pipe;
     try child.spawn();
 
     const stubborn_pid = try waitForPidFile(child_pid_path, 2000);
-    try posix.kill(child.id, posix.SIG.TERM);
+    try posix.kill(child.id, signal);
+    const stderr = try readChildStderr(allocator, &child);
+    defer allocator.free(stderr);
     try expectExitedAny(try child.wait(), "signal teardown exits instead of hanging");
     try waitForProcessGone(stubborn_pid, 3000);
+
+    const expected = try std.fmt.allocPrint(
+        allocator,
+        "janitor: teardown trigger=signal signal={s}\n",
+        .{signal_name},
+    );
+    defer allocator.free(expected);
+    try expectTeardownTrigger(stderr, expected);
+}
+
+/// Reads until every holder of the pipe's write end has exited. The wrapped
+/// command inherits Janitor's stderr, so EOF also proves the drained group no
+/// longer holds it.
+fn readChildStderr(allocator: std.mem.Allocator, child: *std.process.Child) ![]u8 {
+    const stderr_file = child.stderr orelse return error.MissingStderrPipe;
+    return stderr_file.readToEndAlloc(allocator, 64 * 1024);
+}
+
+/// Requires exactly one teardown trigger line, and that it begins with
+/// `expected`, so a trigger reported twice or under the wrong name fails.
+fn expectTeardownTrigger(stderr: []const u8, expected: []const u8) !void {
+    const marker = "janitor: teardown trigger=";
+    const count = std.mem.count(u8, stderr, marker);
+    const start = std.mem.indexOf(u8, stderr, marker);
+    const matches = count == 1 and std.mem.startsWith(u8, stderr[start.?..], expected);
+    if (!matches) {
+        std.debug.print(
+            "expected one teardown trigger line starting with:\n{s}\nstderr was:\n{s}\n",
+            .{ expected, stderr },
+        );
+        return error.TeardownTriggerNotReported;
+    }
 }
 
 const Sandbox = struct {
