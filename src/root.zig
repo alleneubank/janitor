@@ -74,12 +74,31 @@ const ChildState = union(enum) {
 // grows that wrapper.
 extern "c" fn waitid(idtype: c_uint, id: c_uint, info: *posix.siginfo_t, options: c_int) c_int;
 
-const TeardownReason = enum {
-    parent_exited,
-    watched_pid_exited,
-    path_missing,
-    signal,
-    child_exited,
+/// The shutdown signals Janitor watches; any other signal keeps its default
+/// disposition and never reaches the watcher.
+const ShutdownSignal = enum(u8) {
+    term = posix.SIG.TERM,
+    int = posix.SIG.INT,
+    hup = posix.SIG.HUP,
+
+    fn name(self: ShutdownSignal) []const u8 {
+        return switch (self) {
+            .term => "TERM",
+            .int => "INT",
+            .hup => "HUP",
+        };
+    }
+};
+
+/// Why a teardown started, with the subject that was observed, so the
+/// teardown diagnostics can name their cause.
+const TeardownReason = union(enum) {
+    parent_exited: struct { original_parent: posix.pid_t, current_parent: posix.pid_t },
+    watched_pid_exited: posix.pid_t,
+    path_missing: []const u8,
+    signal: ShutdownSignal,
+    /// The direct child exited while other members of its group lived on.
+    child_exited: posix.pid_t,
 };
 
 const WatchEvent = union(enum) {
@@ -87,7 +106,7 @@ const WatchEvent = union(enum) {
     watched_pid_exited,
     child_exited,
     path_missing,
-    signal: u8,
+    signal: ShutdownSignal,
     timeout,
 };
 
@@ -175,42 +194,27 @@ pub fn run(config: Config, allocator: std.mem.Allocator) RunError!u8 {
     ) catch return error.WaitFailed;
     defer watcher.deinit();
 
-    if (getParentPid() != original_parent) {
-        return teardown(allocator, child_pid, child_pgid, config, &watcher, &child_state, .parent_exited);
+    const parent_after_spawn = getParentPid();
+    if (parent_after_spawn != original_parent) {
+        return teardown(allocator, child_pid, child_pgid, config, &watcher, &child_state, .{ .parent_exited = .{
+            .original_parent = original_parent,
+            .current_parent = parent_after_spawn,
+        } });
     }
 
     while (true) {
         const event = watcher.wait(null) catch return error.WaitFailed;
-        switch (event) {
-            .parent_exited => return teardown(
-                allocator,
-                child_pid,
-                child_pgid,
-                config,
-                &watcher,
-                &child_state,
-                .parent_exited,
-            ),
-            .watched_pid_exited => return teardown(
-                allocator,
-                child_pid,
-                child_pgid,
-                config,
-                &watcher,
-                &child_state,
-                .watched_pid_exited,
-            ),
-            .path_missing => return teardown(
-                allocator,
-                child_pid,
-                child_pgid,
-                config,
-                &watcher,
-                &child_state,
-                .path_missing,
-            ),
-            .signal => return teardown(allocator, child_pid, child_pgid, config, &watcher, &child_state, .signal),
-            .child_exited => {
+        const reason: TeardownReason = switch (event) {
+            .parent_exited => .{ .parent_exited = .{
+                .original_parent = original_parent,
+                .current_parent = getParentPid(),
+            } },
+            // The watcher reports these events only when the matching option
+            // was given, so the configured subject is always present.
+            .watched_pid_exited => .{ .watched_pid_exited = config.watch_pid.? },
+            .path_missing => .{ .path_missing = config.watch_path.? },
+            .signal => |signal| .{ .signal = signal },
+            .child_exited => reason: {
                 if (!tryPollChild(child_pid, &child_state)) continue;
                 // On Linux/Darwin the exited group leader is deliberately held
                 // as a zombie to reserve its PGID.  `kill(-pgid, 0)` therefore
@@ -219,14 +223,13 @@ pub fn run(config: Config, allocator: std.mem.Allocator) RunError!u8 {
                 const action = childExitAction(
                     originalGroupHasLiveMember(allocator, child_pid, child_pgid, child_state),
                 );
-                if (action == .teardown) {
-                    return teardown(allocator, child_pid, child_pgid, config, &watcher, &child_state, .child_exited);
-                }
+                if (action == .teardown) break :reason .{ .child_exited = child_pid };
 
                 return reapChild(child_pid, &child_state);
             },
             .timeout => unreachable,
-        }
+        };
+        return teardown(allocator, child_pid, child_pgid, config, &watcher, &child_state, reason);
     }
 }
 
@@ -266,7 +269,7 @@ fn teardownWithDiagnostics(
     reason: TeardownReason,
     diagnostics: *std.Io.Writer,
 ) u8 {
-    _ = reason;
+    reportTeardownReason(diagnostics, reason);
 
     var drain_set = DrainSet.init(allocator, config.drain_scope, child_pid, child_pgid) catch |err| {
         const plan = discoveryPlan(.capture_failed);
@@ -512,6 +515,41 @@ fn writeDiagnostic(comptime format: []const u8, writer: *std.Io.Writer, args: an
     writer.print(format, args) catch return error.WriteFailed;
     writer.flush() catch return error.WriteFailed;
     return null;
+}
+
+/// Names the trigger first, so the snapshot and signaling diagnostics that
+/// follow can be read against their cause.
+fn reportTeardownReason(writer: *std.Io.Writer, reason: TeardownReason) void {
+    const failure = switch (reason) {
+        .parent_exited => |parents| writeDiagnostic(
+            "janitor: teardown trigger=parent-exit original_parent={d} current_parent={d}\n",
+            writer,
+            .{ parents.original_parent, parents.current_parent },
+        ),
+        .watched_pid_exited => |pid| writeDiagnostic(
+            "janitor: teardown trigger=watch-pid pid={d}\n",
+            writer,
+            .{pid},
+        ),
+        // The path is quoted and escaped so that any byte it contains stays
+        // on this one line.
+        .path_missing => |path| writeDiagnostic(
+            "janitor: teardown trigger=watch-path path=\"{f}\"\n",
+            writer,
+            .{std.zig.fmtString(path)},
+        ),
+        .signal => |signal| writeDiagnostic(
+            "janitor: teardown trigger=signal signal={s}\n",
+            writer,
+            .{signal.name()},
+        ),
+        .child_exited => |pid| writeDiagnostic(
+            "janitor: teardown trigger=child-exit pid={d}\n",
+            writer,
+            .{pid},
+        ),
+    };
+    if (failure) |err| reportDiagnosticWriteFailure(err);
 }
 
 fn reportDiscoveryPlan(writer: *std.Io.Writer, plan: DiscoveryPlan, detail: ?[]const u8) void {
@@ -1265,9 +1303,7 @@ fn remainingMs(deadline_ns: u64) u64 {
 
 fn watchedSignalSet() posix.sigset_t {
     var mask = posix.sigemptyset();
-    posix.sigaddset(&mask, posix.SIG.TERM);
-    posix.sigaddset(&mask, posix.SIG.INT);
-    posix.sigaddset(&mask, posix.SIG.HUP);
+    for (std.enums.values(ShutdownSignal)) |signal| posix.sigaddset(&mask, @intFromEnum(signal));
     return mask;
 }
 
@@ -1346,9 +1382,7 @@ const KqueueWatcher = struct {
                 else => return err,
             };
         }
-        try watcher.addSignal(posix.SIG.TERM);
-        try watcher.addSignal(posix.SIG.INT);
-        try watcher.addSignal(posix.SIG.HUP);
+        for (std.enums.values(ShutdownSignal)) |signal| try watcher.addSignal(signal);
 
         if (watch_path) |path| {
             watcher.addPath(path) catch |err| switch (err) {
@@ -1386,7 +1420,8 @@ const KqueueWatcher = struct {
         return switch (@as(EventId, @enumFromInt(event.udata))) {
             .parent => .parent_exited,
             .child, .child_status => .child_exited,
-            .signal => .{ .signal = @intCast(event.ident) },
+            // Only the ShutdownSignal members are registered for this id.
+            .signal => .{ .signal = @enumFromInt(event.ident) },
             .path => .path_missing,
             .watched => .watched_pid_exited,
         };
@@ -1402,9 +1437,9 @@ const KqueueWatcher = struct {
         );
     }
 
-    fn addSignal(self: *KqueueWatcher, signal: u8) !void {
+    fn addSignal(self: *KqueueWatcher, signal: ShutdownSignal) !void {
         try self.addKevent(
-            signal,
+            @intFromEnum(signal),
             std.c.EVFILT.SIGNAL,
             0,
             @intFromEnum(EventId.signal),
@@ -1547,10 +1582,7 @@ const LinuxWatcher = struct {
             .parent => .parent_exited,
             .child => .child_exited,
             .watched => .watched_pid_exited,
-            .signal => blk: {
-                self.drainSignalFd();
-                break :blk .{ .signal = 0 };
-            },
+            .signal => .{ .signal = self.drainSignalFd() },
             .path => blk: {
                 self.drainInotifyFd();
                 break :blk .path_missing;
@@ -1577,15 +1609,27 @@ const LinuxWatcher = struct {
         self.inotify_fd = fd;
     }
 
-    fn drainSignalFd(self: *LinuxWatcher) void {
-        var buffer: [@sizeOf(linux.signalfd_siginfo) * 4]u8 = undefined;
-        while (true) {
-            const read_len = posix.read(self.signal_fd.?, buffer[0..]) catch |err| switch (err) {
-                error.WouldBlock => return,
-                else => return,
-            };
-            if (read_len == 0 or read_len < buffer.len) return;
+    /// Returns the first pending shutdown signal and discards the rest: only
+    /// the signal that started teardown is reported.
+    fn drainSignalFd(self: *LinuxWatcher) ShutdownSignal {
+        var infos: [4]linux.signalfd_siginfo = undefined;
+        const buffer = std.mem.sliceAsBytes(infos[0..]);
+        // epoll reported the descriptor readable and this watcher is its only
+        // reader, so the first read returns at least one whole record.
+        const first_len = posix.read(self.signal_fd.?, buffer) catch |err| {
+            std.debug.panic("signalfd was readable but read failed: {s}", .{@errorName(err)});
+        };
+        std.debug.assert(first_len >= @sizeOf(linux.signalfd_siginfo));
+        std.debug.assert(first_len % @sizeOf(linux.signalfd_siginfo) == 0);
+        // The signalfd mask holds only ShutdownSignal members.
+        const first: ShutdownSignal = @enumFromInt(infos[0].signo);
+
+        // Later records are discarded, so a failed read only ends the drain.
+        var read_len = first_len;
+        while (read_len == buffer.len) {
+            read_len = posix.read(self.signal_fd.?, buffer) catch return first;
         }
+        return first;
     }
 
     fn drainInotifyFd(self: *LinuxWatcher) void {
@@ -1920,4 +1964,23 @@ test "diagnostic writer failures are surfaced immediately" {
     var writer: std.Io.Writer = .failing;
     const failure = writeDiagnostic("janitor: test diagnostic\n", &writer, .{});
     try std.testing.expectEqual(error.WriteFailed, failure.?);
+}
+
+test "teardown trigger line keeps an escaped path and the child-exit subject on one line each" {
+    const cases = [_]struct { reason: TeardownReason, expected: []const u8 }{
+        .{
+            .reason = .{ .path_missing = "/tmp/a \"b\"\nc.lock" },
+            .expected = "janitor: teardown trigger=watch-path path=\"/tmp/a \\\"b\\\"\\nc.lock\"\n",
+        },
+        .{
+            .reason = .{ .child_exited = 4242 },
+            .expected = "janitor: teardown trigger=child-exit pid=4242\n",
+        },
+    };
+    for (cases) |case| {
+        var output: [256]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&output);
+        reportTeardownReason(&writer, case.reason);
+        try std.testing.expectEqualStrings(case.expected, writer.buffered());
+    }
 }

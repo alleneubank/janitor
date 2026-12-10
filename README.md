@@ -79,6 +79,21 @@ deleted or moved, `janitor` treats that as a teardown trigger.
 command is reparented away from `janitor`, so watching the owning process
 directly is more reliable than relying on `janitor`'s immediate parent.
 
+When teardown starts, `janitor` first writes one line to standard error naming
+the trigger and its subject, so an unexpected teardown can be explained from the
+log alone:
+
+```text
+janitor: teardown trigger=parent-exit original_parent=45017 current_parent=1
+janitor: teardown trigger=watch-pid pid=66085
+janitor: teardown trigger=watch-path path="/tmp/session.lock"
+janitor: teardown trigger=signal signal=TERM
+janitor: teardown trigger=child-exit pid=51234
+```
+
+`child-exit` means the command itself exited while other processes in its group
+were still running. A run that ends without teardown prints nothing.
+
 `--poll-ms` is accepted for compatibility with earlier development builds. On
 supported platforms, the active watcher is event-driven and does not use
 periodic idle polling.
