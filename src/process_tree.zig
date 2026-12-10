@@ -470,21 +470,27 @@ const LinuxTargetAcquisition = union(enum) {
     incomplete,
 };
 
-const LinuxProcHandleReader = struct {
-    directory: std.fs.Dir,
+const LinuxStatx = fn (i32, [*:0]const u8, u32, u32, *std.os.linux.Statx) usize;
 
-    fn readEntryIdentity(self: *const LinuxProcHandleReader) LinuxAcquireError!?LinuxProcEntryIdentity {
-        return linuxProcEntryIdentityFromFd(self.directory.fd);
-    }
+fn LinuxProcHandleReader(comptime statx: LinuxStatx) type {
+    return struct {
+        const Self = @This();
 
-    fn readRecord(self: *const LinuxProcHandleReader) LinuxAcquireError!?ProcessRecord {
-        return readLinuxStat(self.directory);
-    }
-};
+        directory: std.fs.Dir,
+
+        fn readEntryIdentity(self: *const Self) LinuxAcquireError!?LinuxProcEntryIdentity {
+            return linuxProcEntryIdentityFromFd(statx, self.directory.fd);
+        }
+
+        fn readRecord(self: *const Self) LinuxAcquireError!?ProcessRecord {
+            return readLinuxStat(self.directory);
+        }
+    };
+}
 
 /// Reads and validates the target through one acquired proc-directory handle.
 /// This is generic only so the test harness can substitute a faithful stable
-/// handle; production passes `LinuxProcHandleReader` backed by a real FD.
+/// handle; production passes a `LinuxProcHandleReader` backed by a real FD.
 fn readLinuxHandleRecord(
     lead: LinuxEnumerationLead,
     reader: anytype,
@@ -604,6 +610,16 @@ fn linuxGroupMembershipEntryFromError(err: anyerror) GroupMembershipWalkEntry {
 
 fn captureLinux(allocator: std.mem.Allocator) (CaptureError || std.mem.Allocator.Error)!Snapshot {
     if (comptime builtin.os.tag != .linux) unreachable;
+    var proc = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return error.SnapshotSetupFailed;
+    defer proc.close();
+    return captureLinuxProc(allocator, std.os.linux.statx, proc);
+}
+
+fn captureLinuxProc(
+    allocator: std.mem.Allocator,
+    comptime statx: LinuxStatx,
+    proc: std.fs.Dir,
+) (CaptureError || std.mem.Allocator.Error)!Snapshot {
     var targets = std.ArrayList(*CapturedTarget).empty;
     errdefer {
         for (targets.items) |target| deinitTarget(allocator, target);
@@ -611,8 +627,6 @@ fn captureLinux(allocator: std.mem.Allocator) (CaptureError || std.mem.Allocator
     }
     var incomplete = false;
 
-    var proc = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return error.SnapshotSetupFailed;
-    defer proc.close();
     var iterator = proc.iterate();
     while (true) {
         const maybe_entry = iterator.next() catch {
@@ -623,7 +637,7 @@ fn captureLinux(allocator: std.mem.Allocator) (CaptureError || std.mem.Allocator
         if (entry.kind != .directory) continue;
         const pid = std.fmt.parseInt(posix.pid_t, entry.name, 10) catch continue;
         if (pid <= 0) continue;
-        switch (try captureLinuxTarget(allocator, proc, entry.name, pid)) {
+        switch (try captureLinuxTarget(allocator, statx, proc, entry.name, pid)) {
             .incomplete => incomplete = true,
             .target => |target| {
                 errdefer deinitTarget(allocator, target);
@@ -647,6 +661,7 @@ fn captureLinuxOne(pid: posix.pid_t) ?ProcessIdentity {
 
 fn captureLinuxTarget(
     allocator: std.mem.Allocator,
+    comptime statx: LinuxStatx,
     proc: std.fs.Dir,
     name: []const u8,
     pid: posix.pid_t,
@@ -655,7 +670,7 @@ fn captureLinuxTarget(
 
     // The numeric directory entry is just a lead. Record its identity before
     // open, then require the retained FD to denote that same proc entry.
-    const entry_identity = try linuxProcEntryIdentityAt(proc.fd, name) orelse return .incomplete;
+    const entry_identity = try linuxProcEntryIdentityAt(statx, proc.fd, name) orelse return .incomplete;
     var process = proc.openDir(name, .{ .iterate = true }) catch |err| {
         _ = try linuxAcquisitionDispositionFromError(err);
         return .incomplete;
@@ -663,7 +678,7 @@ fn captureLinuxTarget(
     var transferred = false;
     defer if (!transferred) process.close();
 
-    var reader: LinuxProcHandleReader = .{ .directory = process };
+    var reader: LinuxProcHandleReader(statx) = .{ .directory = process };
     const provisional = try readLinuxHandleRecord(.{
         .pid = pid,
         .entry_identity = entry_identity,
@@ -698,24 +713,26 @@ fn captureLinuxTarget(
 }
 
 fn linuxProcEntryIdentityAt(
+    comptime statx: LinuxStatx,
     proc_fd: posix.fd_t,
     name: []const u8,
 ) LinuxAcquireError!?LinuxProcEntryIdentity {
     const name_z = posix.toPosixPath(name) catch return error.SnapshotSetupFailed;
-    return linuxProcEntryIdentityFromStatx(proc_fd, &name_z, std.os.linux.AT.NO_AUTOMOUNT);
+    return linuxProcEntryIdentityFromStatx(statx, proc_fd, &name_z, std.os.linux.AT.NO_AUTOMOUNT);
 }
 
-fn linuxProcEntryIdentityFromFd(fd: posix.fd_t) LinuxAcquireError!?LinuxProcEntryIdentity {
-    return linuxProcEntryIdentityFromStatx(fd, "", std.os.linux.AT.EMPTY_PATH);
+fn linuxProcEntryIdentityFromFd(comptime statx: LinuxStatx, fd: posix.fd_t) LinuxAcquireError!?LinuxProcEntryIdentity {
+    return linuxProcEntryIdentityFromStatx(statx, fd, "", std.os.linux.AT.EMPTY_PATH);
 }
 
 fn linuxProcEntryIdentityFromStatx(
+    comptime statx: LinuxStatx,
     dir_fd: posix.fd_t,
     path: [*:0]const u8,
     flags: u32,
 ) LinuxAcquireError!?LinuxProcEntryIdentity {
     var metadata = std.mem.zeroes(std.os.linux.Statx);
-    const result = std.os.linux.statx(
+    const result = statx(
         dir_fd,
         path,
         flags,
@@ -729,7 +746,7 @@ fn linuxProcEntryIdentityFromStatx(
             return null;
         },
     }
-    if ((metadata.mask & std.os.linux.STATX_INO) == 0) return error.UnsupportedProcHandle;
+    if ((metadata.mask & std.os.linux.STATX_INO) == 0) return null;
     if ((metadata.mask & std.os.linux.STATX_TYPE) == 0) return error.UnsupportedProcHandle;
     if ((metadata.mode & std.os.linux.S.IFMT) != std.os.linux.S.IFDIR) return null;
     return .{ .inode = metadata.ino };
@@ -1510,6 +1527,63 @@ test "Darwin capture record reads distinguish gone from unavailable" {
         DarwinProcPidInfoDisposition.unavailable,
         darwinProcPidInfoDisposition(@sizeOf(ProcBsdInfo) - 1, .SUCCESS),
     );
+}
+
+/// Writes a `/proc/<pid>/stat` record whose start time (field 22) is `start`.
+fn writeLinuxStatFixture(
+    proc: std.fs.Dir,
+    pid: posix.pid_t,
+    ppid: posix.pid_t,
+    pgid: posix.pid_t,
+    start: u64,
+) !void {
+    var name: [32]u8 = undefined;
+    const pid_name = try std.fmt.bufPrint(&name, "{d}", .{pid});
+    try proc.makeDir(pid_name);
+    var process = try proc.openDir(pid_name, .{});
+    defer process.close();
+    var line: [256]u8 = undefined;
+    const stat = try std.fmt.bufPrint(
+        &line,
+        "{d} (fixture) S {d} {d} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {d} 0\n",
+        .{ pid, ppid, pgid, start },
+    );
+    try process.writeFile(.{ .sub_path = "stat", .data = stat });
+}
+
+/// A kernel whose statx answers succeed without `STATX_INO` for one path.
+fn StatxWithoutInode(comptime stripped_path: []const u8) type {
+    return struct {
+        fn statx(dirfd: i32, path: [*:0]const u8, flags: u32, mask: u32, buffer: *std.os.linux.Statx) usize {
+            const result = std.os.linux.statx(dirfd, path, flags, mask, buffer);
+            if (std.mem.eql(u8, std.mem.span(path), stripped_path)) buffer.mask &= ~@as(u32, std.os.linux.STATX_INO);
+            return result;
+        }
+    };
+}
+
+test "linux capture rejects only the proc entry whose statx answer lacks an inode" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeLinuxStatFixture(tmp.dir, 1, 0, 1, 100);
+    try writeLinuxStatFixture(tmp.dir, 2, 1, 1, 200);
+    try writeLinuxStatFixture(tmp.dir, 3, 1, 1, 300);
+
+    var complete = try captureLinuxProc(std.testing.allocator, std.os.linux.statx, tmp.dir);
+    defer complete.deinit(std.testing.allocator);
+    try std.testing.expect(!complete.incomplete);
+    try std.testing.expectEqual(@as(usize, 3), complete.targets.len);
+
+    var partial = try captureLinuxProc(std.testing.allocator, StatxWithoutInode("3").statx, tmp.dir);
+    defer partial.deinit(std.testing.allocator);
+    try std.testing.expect(partial.incomplete);
+    var captured_pids = [_]posix.pid_t{ 0, 0 };
+    try std.testing.expectEqual(captured_pids.len, partial.targets.len);
+    for (partial.targets, &captured_pids) |target, *pid| pid.* = target.record().identity.pid;
+    std.mem.sort(posix.pid_t, &captured_pids, {}, std.sort.asc(posix.pid_t));
+    try std.testing.expectEqualSlices(posix.pid_t, &.{ 1, 2 }, &captured_pids);
 }
 
 test "linux public captureIdentity path compiles" {
