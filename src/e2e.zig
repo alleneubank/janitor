@@ -53,6 +53,7 @@ pub fn main() !void {
     try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.TERM, "TERM");
     try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.INT, "INT");
     try testSignalKillsProcessGroup(allocator, janitor_exe, posix.SIG.HUP, "HUP");
+    try testStderrFileKeepsEveryLine(allocator, janitor_exe);
     try testParentDeathKillsProcessGroup(allocator, janitor_exe);
     try testInteractiveForegroundHandoff(allocator, janitor_exe);
     try testWatchPathDetachedDescendant(allocator, janitor_exe, e2e_exe, false);
@@ -902,6 +903,52 @@ fn testSignalKillsProcessGroup(
     );
     defer allocator.free(expected);
     try expectTeardownTrigger(stderr, expected);
+}
+
+// REQ-JANITOR-028: Janitor and the command share one stderr file. The command
+// is still writing when teardown starts, so a Janitor line that overwrites
+// output, or that output splits, leaves a line neither of them wrote.
+fn testStderrFileKeepsEveryLine(allocator: std.mem.Allocator, janitor_exe: []const u8) !void {
+    var sandbox = try Sandbox.init(allocator, "stderr-file");
+    defer sandbox.deinit();
+
+    const ready_path = try sandbox.path("ready.pid");
+    const stderr_path = try sandbox.path("stderr.log");
+    const first_line = "first line, longer than the teardown trigger line that follows it";
+    const repeated_line = "still writing";
+    const runner_script = try Sandbox.writeScriptFmt(
+        \\echo "{s}" >&2
+        \\echo $$ > "{s}"
+        \\while :; do echo "{s}" >&2; done
+        \\
+    , sandbox, "runner.sh", .{ first_line, ready_path, repeated_line });
+    const launch_script = try Sandbox.writeScriptFmt(
+        \\exec "{s}" --grace-ms 150 -- sh "{s}" 2> "{s}"
+        \\
+    , sandbox, "launch.sh", .{ janitor_exe, runner_script, stderr_path });
+
+    var child = std.process.Child.init(&.{ "sh", launch_script }, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Inherit;
+    try child.spawn();
+    _ = try waitForPidFile(ready_path, 2000);
+    try posix.kill(child.id, posix.SIG.TERM);
+    try expectExitedAny(try child.wait(), "teardown with stderr in a file exits instead of hanging");
+
+    const stderr = try std.fs.cwd().readFileAlloc(allocator, stderr_path, 64 * 1024 * 1024);
+    defer allocator.free(stderr);
+    try std.testing.expect(std.mem.startsWith(u8, stderr, first_line ++ "\n"));
+    try expectTeardownTrigger(stderr, "janitor: teardown trigger=signal signal=TERM\n");
+
+    var lines = std.mem.splitScalar(u8, stderr[first_line.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 and lines.peek() == null) break;
+        if (std.mem.eql(u8, line, repeated_line)) continue;
+        if (std.mem.startsWith(u8, line, "janitor: ") or std.mem.startsWith(u8, line, "warning: ")) continue;
+        std.debug.print("damaged line in the stderr file: {s}\n", .{line});
+        return error.StderrFileLineDamaged;
+    }
 }
 
 /// Reads until every holder of the pipe's write end has exited. The wrapped

@@ -242,10 +242,13 @@ fn teardown(
     child_state: *ChildState,
     reason: TeardownReason,
 ) u8 {
-    // Teardown diagnostics are safety disclosures, so every reporter writes
-    // through an unbuffered stderr interface. A deferred flush could fail
-    // after a reporter had accepted bytes and make that disclosure disappear.
-    var stderr = std.fs.File.stderr().writer(&.{});
+    // The command shares this file and may still be writing to it. Streaming
+    // mode appends at the shared position instead of overwriting from offset 0,
+    // and the buffer turns each line into one write that the command's output
+    // cannot split. `writeDiagnostic` flushes every line, so a failed write is
+    // reported at once.
+    var buffer: [4096]u8 = undefined;
+    var stderr = std.fs.File.stderr().writerStreaming(&buffer);
 
     return teardownWithDiagnostics(
         allocator,
