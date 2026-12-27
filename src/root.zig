@@ -674,6 +674,7 @@ const DrainSet = struct {
             self.captured.items,
             current.items,
             snapshot.unbound,
+            self.child_pgid,
         );
         defer discovered.deinit(allocator);
         if (discovered.incomplete) {

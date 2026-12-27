@@ -166,7 +166,7 @@ pub fn descendantClosure(
             try selected.append(allocator, candidate);
         }
     }
-    if (mayMissDescendant(table, unbound, table[root_index..][0..1], selected.items)) incomplete = true;
+    if (mayMissDescendant(table, unbound, table[root_index..][0..1], selected.items, null)) incomplete = true;
 
     return .{ .records = try selected.toOwnedSlice(allocator), .incomplete = incomplete };
 }
@@ -178,6 +178,7 @@ pub fn resweepDescendants(
     captured: []const ProcessRecord,
     resweep_table: []const ProcessRecord,
     unbound: []const UnboundProcess,
+    original_pgid: posix.pid_t,
 ) !Discovery {
     var selected = std.ArrayList(ProcessRecord).empty;
     errdefer selected.deinit(allocator);
@@ -226,7 +227,7 @@ pub fn resweepDescendants(
             try appendUnique(allocator, &selected, candidate);
         }
     }
-    if (mayMissDescendant(resweep_table, unbound, captured, selected.items)) incomplete = true;
+    if (mayMissDescendant(resweep_table, unbound, captured, selected.items, original_pgid)) incomplete = true;
 
     return .{ .records = try selected.toOwnedSlice(allocator), .incomplete = incomplete };
 }
@@ -272,16 +273,20 @@ fn optionalIdentityEql(left: ?ProcessIdentity, right: ?ProcessIdentity) bool {
 /// Whether a process that is neither captured nor selected could still descend
 /// from a captured one, or the table is too ambiguous to tell. A captured
 /// process stays covered by its own target even when a later read cannot bind it.
+/// A bound process in `signaled_pgid` is covered by the signal to that group;
+/// an unbound one is not, because another user's process can refuse it.
 fn mayMissDescendant(
     table: []const ProcessRecord,
     unbound: []const UnboundProcess,
     captured: []const ProcessRecord,
     selected: []const ProcessRecord,
+    signaled_pgid: ?posix.pid_t,
 ) bool {
     var incomplete = false;
     for (table) |item| {
         _ = uniqueExactIndexForPid(table, item.identity.pid, &incomplete);
         if (containsIdentity(selected, item.identity) or containsIdentity(captured, item.identity)) continue;
+        if (item.pgid == signaled_pgid) continue;
         if (!isOutside(table, unbound, captured, item.identity.pid)) incomplete = true;
     }
     for (unbound) |process| {
@@ -317,11 +322,7 @@ fn containsPid(records: []const ProcessRecord, pid: posix.pid_t) bool {
     return false;
 }
 
-fn parentPid(
-    table: []const ProcessRecord,
-    unbound: []const UnboundProcess,
-    pid: posix.pid_t,
-) ?posix.pid_t {
+fn parentPid(table: []const ProcessRecord, unbound: []const UnboundProcess, pid: posix.pid_t) ?posix.pid_t {
     for (table) |item| if (item.identity.pid == pid) return item.ppid;
     for (unbound) |process| if (process.pid == pid) return process.ppid;
     return null;
@@ -1286,7 +1287,7 @@ test "parent identity binding rejects recycled parent slots" {
         try std.testing.expectEqual(case.expected_len != 3, closure.incomplete);
 
         const captured = [_]ProcessRecord{testRecord(10, 1, 0, 10)};
-        var resweep = try resweepDescendants(std.testing.allocator, &captured, &table, &.{});
+        var resweep = try resweepDescendants(std.testing.allocator, &captured, &table, &.{}, captured[0].pgid);
         defer resweep.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected_len, resweep.records.len);
         try std.testing.expectEqual(case.expected_len != 3, resweep.incomplete);
@@ -1301,7 +1302,7 @@ test "resweep deduplicates exact rows and rejects recycled intermediates" {
         testBoundRecord(42, 3, 41, 2, 77),
         testBoundRecord(42, 3, 41, 2, 77),
     };
-    var result = try resweepDescendants(std.testing.allocator, &captured, &resweep, &.{});
+    var result = try resweepDescendants(std.testing.allocator, &captured, &resweep, &.{}, captured[0].pgid);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), result.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 40), result.records[0].identity.pid);
@@ -1314,7 +1315,7 @@ test "resweep deduplicates exact rows and rejects recycled intermediates" {
         testBoundRecord(41, 9, 40, 1, 40),
         testBoundRecord(42, 3, 41, 2, 77),
     };
-    var stale = try resweepDescendants(std.testing.allocator, &captured, &recycled_intermediate, &.{});
+    var stale = try resweepDescendants(std.testing.allocator, &captured, &recycled_intermediate, &.{}, 40);
     defer stale.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), stale.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 40), stale.records[0].identity.pid);
@@ -1328,7 +1329,7 @@ test "resweep permits a surviving non-root anchor and rejects conflicting rows" 
         testBoundRecord(51, 2, 50, 1, 50),
         testBoundRecord(52, 3, 51, 2, 77),
     };
-    var expanded = try resweepDescendants(std.testing.allocator, &captured, &surviving_child, &.{});
+    var expanded = try resweepDescendants(std.testing.allocator, &captured, &surviving_child, &.{}, captured[0].pgid);
     defer expanded.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), expanded.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 51), expanded.records[0].identity.pid);
@@ -1341,7 +1342,7 @@ test "resweep permits a surviving non-root anchor and rejects conflicting rows" 
         testBoundRecord(51, 7, 50, 1, 50),
         testBoundRecord(52, 3, 51, 2, 77),
     };
-    var ambiguous = try resweepDescendants(std.testing.allocator, &captured, &conflicting, &.{});
+    var ambiguous = try resweepDescendants(std.testing.allocator, &captured, &conflicting, &.{}, captured[0].pgid);
     defer ambiguous.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), ambiguous.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 50), ambiguous.records[0].identity.pid);
@@ -1373,7 +1374,7 @@ test "processes that cannot be descendants leave discovery complete" {
     try std.testing.expectEqualSlices(ProcessRecord, table[2..], closure.records);
     try std.testing.expect(!closure.incomplete);
 
-    var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, &unbound);
+    var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, &unbound, 500);
     defer resweep.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(ProcessRecord, table[2..], resweep.records);
     try std.testing.expect(!resweep.incomplete);
@@ -1409,33 +1410,64 @@ test "a possible descendant that could not be bound leaves discovery incomplete"
         try std.testing.expectEqualSlices(ProcessRecord, table[2..], closure.records);
         try std.testing.expect(closure.incomplete);
 
-        var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, unbound);
+        var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, unbound, 500);
         defer resweep.deinit(std.testing.allocator);
         try std.testing.expectEqualSlices(ProcessRecord, table[2..], resweep.records);
         try std.testing.expect(resweep.incomplete);
     }
 }
 
-test "resweep covers a captured survivor that init adopted but not its later children" {
-    // Child 500 has exited, so launchd adopted 501 and its record cannot be
-    // bound any more; the target captured before the exit still covers it.
-    const captured = unprivileged_macos_table[2..];
-    const adopted = unprivileged_macos_unbound ++ [_]UnboundProcess{.{ .pid = 501, .ppid = 1 }};
-    var survivor = try resweepDescendants(
-        std.testing.allocator,
-        captured,
-        unprivileged_macos_table[0..2],
-        &adopted,
-    );
-    defer survivor.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), survivor.records.len);
-    try std.testing.expect(!survivor.incomplete);
-
-    const later_child = unprivileged_macos_table[0..2].* ++ [_]ProcessRecord{testBoundRecord(502, 52, 501, 51, 501)};
-    var missed = try resweepDescendants(std.testing.allocator, captured, &later_child, &adopted);
-    defer missed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), missed.records.len);
-    try std.testing.expect(missed.incomplete);
+test "resweep warns about a survivor's later child only when no signal reaches it" {
+    // Child 500 has exited, so launchd adopted its survivors: 501, detached, and
+    // 503, still in the original group. Neither can be bound any more, but the
+    // targets captured before the exit still cover them.
+    const in_group = testBoundRecord(503, 53, 500, 50, 500);
+    const captured = unprivileged_macos_table[2..].* ++ [_]ProcessRecord{in_group};
+    const adopted = unprivileged_macos_unbound ++ [_]UnboundProcess{
+        .{ .pid = 501, .ppid = 1 },
+        .{ .pid = 503, .ppid = 1 },
+    };
+    const Case = struct {
+        name: []const u8,
+        table: []const ProcessRecord = &.{},
+        unbound: []const UnboundProcess = &.{},
+        incomplete: bool,
+    };
+    const cases = [_]Case{
+        .{ .name = "no later child", .incomplete = false },
+        .{
+            .name = "later child in the original group",
+            .table = &.{testBoundRecord(504, 54, 503, 53, 500)},
+            .incomplete = false,
+        },
+        .{
+            .name = "later child that left the original group",
+            .table = &.{testBoundRecord(504, 54, 503, 53, 504)},
+            .incomplete = true,
+        },
+        .{
+            .name = "later child of the detached survivor",
+            .table = &.{testBoundRecord(502, 52, 501, 51, 501)},
+            .incomplete = true,
+        },
+        .{
+            .name = "later child of another user",
+            .unbound = &.{.{ .pid = 504, .ppid = 503 }},
+            .incomplete = true,
+        },
+    };
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.log.err("later child case failed: {s}", .{case.name});
+        const table = try std.mem.concat(allocator, ProcessRecord, &.{ unprivileged_macos_table[0..2], case.table });
+        defer allocator.free(table);
+        const unbound = try std.mem.concat(allocator, UnboundProcess, &.{ &adopted, case.unbound });
+        defer allocator.free(unbound);
+        var resweep = try resweepDescendants(allocator, &captured, table, unbound, 500);
+        defer resweep.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), resweep.records.len);
+        try std.testing.expectEqual(case.incomplete, resweep.incomplete);
+    }
 }
 
 test "linux handle reader rejects a recycled proc entry and accepts an exact handle" {

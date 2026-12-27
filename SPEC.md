@@ -157,7 +157,10 @@ the original child process group.
   unprivileged user cannot read the identity of another user's process,
   discovery is incomplete only when such a process could be a descendant: its
   numeric parent links lead to a captured process, or cannot be followed to
-  launchd. Those links decide only whether to emit the diagnostic; they never
+  launchd. A resweep also stays silent about a process it can identify inside
+  the original group, because the forced signal to that group reaches it. It
+  still diagnoses a process outside that group that a surviving descendant
+  started after launchd adopted the survivor. Those links decide only whether to emit the diagnostic; they never
   authorize a signal. A captured process that has exited but is not yet reaped
   is gone, not unverifiable. The separate
   process-group membership walk proves only whether a live non-zombie member
@@ -430,8 +433,8 @@ the original child process group.
   disappearance from unavailable entries` table-driven unit coverage; Darwin
   parent-link coverage in `processes that cannot be descendants leave discovery
   complete`, `a possible descendant that could not be bound leaves discovery
-  incomplete`, and `resweep covers a captured survivor that init adopted but not
-  its later children`; Darwin zombie classification; Darwin
+  incomplete`, and `resweep warns about a survivor's later child only when no
+  signal reaches it`; Darwin zombie classification; Darwin
   kernel-filtered membership enumeration coverage for retained-zombie-only,
   another member, and enumeration failure; Linux-native
   `native current-process target liveness uses retained linux handle` coverage;
