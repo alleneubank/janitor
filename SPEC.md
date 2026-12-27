@@ -177,6 +177,11 @@ the original child process group.
   `signal signal=<TERM|INT|HUP>`, or `child-exit pid=<child pid>` when the
   direct child exits while its group still has members. A run that ends
   without teardown writes no such line.
+- **REQ-JANITOR-028**: Janitor writes standard error and standard output at the
+  position it shares with the supervised command, never at an offset of its
+  own, so saving either to a regular file keeps all earlier output. Each
+  teardown diagnostic up to 4096 bytes is one write, so output the command is
+  still producing cannot split it.
 - **REQ-RELEASE-001**: The repository provides a local macOS release script that
   builds `ReleaseSafe`, applies a credential-free ad-hoc signature, packages
   README and LICENSE beside the binary, extracts the archive, and verifies the
@@ -373,6 +378,10 @@ the original child process group.
   subject; `testTrivialExitSkipsGraceWindow` requires empty standard error when
   no teardown runs; `src/root.zig` `teardown trigger line keeps an escaped path
   and the child-exit subject on one line each`.
+- REQ-JANITOR-028: compiled-binary `src/e2e.zig`
+  `testStderrFileKeepsEveryLine`, with the command still writing to the same
+  standard error file when teardown starts. The `cc-hook` standard output
+  writer has no automated coverage.
 - REQ-JANITOR-015: `src/root.zig` `versionLine` test, `src/e2e.zig`
   `testVersionCommand`.
 - REQ-JANITOR-016: `src/check_plugin_version.zig` and `zig build

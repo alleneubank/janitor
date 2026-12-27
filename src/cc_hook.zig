@@ -617,7 +617,8 @@ fn selfJanitorPath(allocator: std.mem.Allocator) ![]u8 {
 
 fn emitPreToolUseUpdate(command: []const u8) !void {
     var buffer: [4096]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&buffer);
+    // Positional mode would overwrite whatever a stdout file already holds.
+    var stdout = std.fs.File.stdout().writerStreaming(&buffer);
     try std.json.Stringify.value(.{
         .hookSpecificOutput = .{
             .hookEventName = "PreToolUse",
