@@ -635,16 +635,16 @@ const DrainSet = struct {
 
         var snapshot = try process_tree.captureAll(allocator);
         errdefer snapshot.deinit(allocator);
-        result.plan = discoveryPlan(if (snapshot.incomplete) .incomplete else .complete);
         const child = findTargetByPid(snapshot.targets, child_pid) orelse return error.ChildNotInSnapshot;
-        try appendEscapedClosure(
+        const closure_incomplete = try appendEscapedClosure(
             allocator,
             &result.captured,
             &result.escaped,
-            snapshot.targets,
+            snapshot,
             child.record(),
             child_pgid,
         );
+        result.plan = discoveryPlan(if (snapshot.incomplete or closure_incomplete) .incomplete else .complete);
         result.initial = snapshot;
         return result;
     }
@@ -669,7 +669,12 @@ const DrainSet = struct {
         var current = std.ArrayList(process_tree.ProcessRecord).empty;
         defer current.deinit(allocator);
         for (snapshot.targets) |target| try current.append(allocator, target.record());
-        var discovered = try process_tree.resweepDescendants(allocator, self.captured.items, current.items);
+        var discovered = try process_tree.resweepDescendants(
+            allocator,
+            self.captured.items,
+            current.items,
+            snapshot.unbound,
+        );
         defer discovered.deinit(allocator);
         if (discovered.incomplete) {
             std.log.warn("descendant resweep could not prove every ancestry link", .{});
@@ -761,18 +766,19 @@ fn appendResweptTargets(
     }
 }
 
+/// Publishes the proven closure and reports whether it may miss a descendant.
 fn appendEscapedClosure(
     allocator: std.mem.Allocator,
     captured: *std.ArrayList(process_tree.ProcessRecord),
     escaped: *std.ArrayList(*process_tree.CapturedTarget),
-    targets: []const *process_tree.CapturedTarget,
+    snapshot: process_tree.Snapshot,
     child: process_tree.ProcessRecord,
     child_pgid: posix.pid_t,
-) !void {
+) !bool {
     var records = std.ArrayList(process_tree.ProcessRecord).empty;
     defer records.deinit(allocator);
-    for (targets) |target| try records.append(allocator, target.record());
-    var closure = try process_tree.descendantClosure(allocator, records.items, child.identity);
+    for (snapshot.targets) |target| try records.append(allocator, target.record());
+    var closure = try process_tree.descendantClosure(allocator, records.items, snapshot.unbound, child.identity);
     defer closure.deinit(allocator);
     if (closure.incomplete) {
         std.log.warn("descendant snapshot could not prove every ancestry link", .{});
@@ -780,9 +786,10 @@ fn appendEscapedClosure(
     for (closure.records) |record| {
         try appendUniqueRecord(allocator, captured, record);
         if (!record.isEscaped(child_pgid)) continue;
-        const target = findTargetByIdentity(targets, record.identity) orelse continue;
+        const target = findTargetByIdentity(snapshot.targets, record.identity) orelse continue;
         try appendUniqueTarget(allocator, escaped, target);
     }
+    return closure.incomplete;
 }
 
 fn appendUniqueRecord(

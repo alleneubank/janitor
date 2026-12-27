@@ -104,6 +104,15 @@ fn classifyGroupMembershipWalk(
     return .none;
 }
 
+/// A live process whose identity capture could not bind, usually because it or
+/// its parent belongs to another user. It has no identity, so it can only show
+/// that the process is outside a tree and never authorizes a signal.
+pub const UnboundProcess = struct {
+    pid: posix.pid_t,
+    /// Null when the platform withholds even the parent PID.
+    ppid: ?posix.pid_t,
+};
+
 pub const Discovery = struct {
     records: []ProcessRecord,
     incomplete: bool,
@@ -115,17 +124,18 @@ pub const Discovery = struct {
 };
 
 /// Selects only the parent-identity-bound closure rooted at an exact identity.
-/// A missing, unbound, or duplicate parent makes the answer incomplete and
+/// An unproven link that could lead to the root makes the answer incomplete and
 /// excludes the branch; it never turns a numeric PID into ownership evidence.
 pub fn descendantClosure(
     allocator: std.mem.Allocator,
     table: []const ProcessRecord,
+    unbound: []const UnboundProcess,
     root: ProcessIdentity,
 ) !Discovery {
     var selected = std.ArrayList(ProcessRecord).empty;
     errdefer selected.deinit(allocator);
 
-    var incomplete = tableHasAmbiguityOrMissingParent(table);
+    var incomplete = false;
     const root_index = uniqueExactIndexForPid(table, root.pid, &incomplete) orelse {
         return .{ .records = try selected.toOwnedSlice(allocator), .incomplete = true };
     };
@@ -156,6 +166,7 @@ pub fn descendantClosure(
             try selected.append(allocator, candidate);
         }
     }
+    if (mayMissDescendant(table, unbound, table[root_index..][0..1], selected.items)) incomplete = true;
 
     return .{ .records = try selected.toOwnedSlice(allocator), .incomplete = incomplete };
 }
@@ -166,11 +177,12 @@ pub fn resweepDescendants(
     allocator: std.mem.Allocator,
     captured: []const ProcessRecord,
     resweep_table: []const ProcessRecord,
+    unbound: []const UnboundProcess,
 ) !Discovery {
     var selected = std.ArrayList(ProcessRecord).empty;
     errdefer selected.deinit(allocator);
 
-    var incomplete = tableHasAmbiguityOrMissingParent(resweep_table);
+    var incomplete = false;
     // Every still-present captured identity is a possible safe anchor. A
     // stale root must not prevent a separately captured, still-live child
     // from anchoring its own new descendants; conversely, a recycled captured
@@ -214,6 +226,7 @@ pub fn resweepDescendants(
             try appendUnique(allocator, &selected, candidate);
         }
     }
+    if (mayMissDescendant(resweep_table, unbound, captured, selected.items)) incomplete = true;
 
     return .{ .records = try selected.toOwnedSlice(allocator), .incomplete = incomplete };
 }
@@ -256,18 +269,62 @@ fn optionalIdentityEql(left: ?ProcessIdentity, right: ?ProcessIdentity) bool {
     return right == null;
 }
 
-fn tableHasAmbiguityOrMissingParent(table: []const ProcessRecord) bool {
+/// Whether a process that is neither captured nor selected could still descend
+/// from a captured one, or the table is too ambiguous to tell. A captured
+/// process stays covered by its own target even when a later read cannot bind it.
+fn mayMissDescendant(
+    table: []const ProcessRecord,
+    unbound: []const UnboundProcess,
+    captured: []const ProcessRecord,
+    selected: []const ProcessRecord,
+) bool {
     var incomplete = false;
     for (table) |item| {
-        if (item.ppid > 0 and uniqueExactIndexForPid(table, item.ppid, &incomplete) == null) {
-            incomplete = true;
-        }
-        if (item.ppid > 0 and item.parent_identity == null) incomplete = true;
-        // Check this PID as well, including rows unrelated to the requested
-        // root. A partial/ambiguous global table must not be called complete.
         _ = uniqueExactIndexForPid(table, item.identity.pid, &incomplete);
+        if (containsIdentity(selected, item.identity) or containsIdentity(captured, item.identity)) continue;
+        if (!isOutside(table, unbound, captured, item.identity.pid)) incomplete = true;
+    }
+    for (unbound) |process| {
+        if (containsPid(captured, process.pid)) continue;
+        if (!isOutside(table, unbound, captured, process.pid)) incomplete = true;
     }
     return incomplete;
+}
+
+/// Proves that `pid` descends from no captured process by following numeric
+/// parent links up to init. A link changes only when the parent dies, so the
+/// links between a live descendant and its captured ancestor hold for the whole
+/// table read, and a chain that reaches init without meeting one proves absence.
+fn isOutside(
+    table: []const ProcessRecord,
+    unbound: []const UnboundProcess,
+    captured: []const ProcessRecord,
+    pid: posix.pid_t,
+) bool {
+    const init_pid = 1;
+    var current = pid;
+    // A longer chain revisits a PID, so its links cannot all be current.
+    for (0..table.len + unbound.len + 1) |_| {
+        if (current <= init_pid) return true;
+        if (containsPid(captured, current)) return false;
+        current = parentPid(table, unbound, current) orelse return false;
+    }
+    return false;
+}
+
+fn containsPid(records: []const ProcessRecord, pid: posix.pid_t) bool {
+    for (records) |item| if (item.identity.pid == pid) return true;
+    return false;
+}
+
+fn parentPid(
+    table: []const ProcessRecord,
+    unbound: []const UnboundProcess,
+    pid: posix.pid_t,
+) ?posix.pid_t {
+    for (table) |item| if (item.identity.pid == pid) return item.ppid;
+    for (unbound) |process| if (process.pid == pid) return process.ppid;
+    return null;
 }
 
 fn containsIdentity(records: []const ProcessRecord, identity: ProcessIdentity) bool {
@@ -396,11 +453,15 @@ fn deinitTarget(allocator: std.mem.Allocator, target: *CapturedTarget) void {
 
 pub const Snapshot = struct {
     targets: []*CapturedTarget,
+    /// Processes without a target whose place in the tree the closure judges.
+    unbound: []const UnboundProcess = &.{},
+    /// Processes may exist that neither list names.
     incomplete: bool,
 
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         for (self.targets) |target| deinitTarget(allocator, target);
         allocator.free(self.targets);
+        allocator.free(self.unbound);
         self.* = undefined;
     }
 };
@@ -415,8 +476,9 @@ const LinuxAcquireError = error{
 
 pub const CaptureError = error{ UnsupportedPlatform, SnapshotSetupFailed } || LinuxAcquireError;
 
-/// Captures every readable process record. Expected disappearance or unreadable
-/// entries only marks the snapshot incomplete; allocation/setup errors escape.
+/// Captures every readable process record. An unreadable entry becomes an
+/// unbound process on macOS and marks the snapshot incomplete on Linux, as does
+/// a disappearance there; allocation/setup errors escape.
 pub fn captureAll(allocator: std.mem.Allocator) (CaptureError || std.mem.Allocator.Error)!Snapshot {
     return switch (builtin.os.tag) {
         .linux => captureLinux(allocator),
@@ -876,7 +938,16 @@ extern "c" fn proc_pidinfo(
 /// immediately after a libproc call, before any operation can overwrite it.
 extern "c" fn __error() *c_int;
 
+/// `struct proc_bsdshortinfo`, which macOS discloses for every user's
+/// processes. Only the leading links are read.
+const ProcBsdShortInfo = extern struct {
+    pid: u32,
+    ppid: u32,
+    unread: [14]u32,
+};
+
 const proc_pidtbsdinfo = 3;
+const proc_pidt_shortbsdinfo = 13;
 const proc_pgrp_only = 2;
 
 /// `proc_listpids(PROC_PGRP_ONLY, ...)` is the Darwin membership authority.
@@ -1008,17 +1079,38 @@ fn captureDarwin(allocator: std.mem.Allocator) (CaptureError || std.mem.Allocato
         for (targets.items) |target| deinitTarget(allocator, target);
         targets.deinit(allocator);
     }
+    var unbound = std.ArrayList(UnboundProcess).empty;
+    errdefer unbound.deinit(allocator);
     for (pids[0..@min(capacity, actual_count)]) |pid| {
         if (pid <= 0) continue;
         const item = captureDarwinBoundRecord(pid) orelse {
-            incomplete = true;
+            if (readDarwinUnbound(pid)) |process| try unbound.append(allocator, process);
             continue;
         };
         const target = try allocateTarget(allocator, item, .darwin_revalidate);
         errdefer deinitTarget(allocator, target);
         try targets.append(allocator, target);
     }
-    return .{ .targets = try targets.toOwnedSlice(allocator), .incomplete = incomplete };
+    const unbound_processes = try unbound.toOwnedSlice(allocator);
+    errdefer allocator.free(unbound_processes);
+    return .{
+        .targets = try targets.toOwnedSlice(allocator),
+        .unbound = unbound_processes,
+        .incomplete = incomplete,
+    };
+}
+
+/// Returns null only when no live process holds `pid`; a zombie does not count.
+fn readDarwinUnbound(pid: posix.pid_t) ?UnboundProcess {
+    if (comptime builtin.os.tag != .macos) return .{ .pid = pid, .ppid = null };
+    var info: ProcBsdShortInfo = undefined;
+    const returned = proc_pidinfo(pid, proc_pidt_shortbsdinfo, 0, @ptrCast(&info), @sizeOf(ProcBsdShortInfo));
+    const errno_code = darwinThreadErrno();
+    return switch (darwinProcPidInfoDisposition(returned, @sizeOf(ProcBsdShortInfo), errno_code)) {
+        .complete => .{ .pid = pid, .ppid = @intCast(info.ppid) },
+        .unavailable => .{ .pid = pid, .ppid = null },
+        .disappeared => null,
+    };
 }
 
 fn captureDarwinOne(pid: posix.pid_t) ?ProcessIdentity {
@@ -1031,10 +1123,9 @@ fn captureDarwinRecord(pid: posix.pid_t) ?ProcessRecord {
     var info: ProcBsdInfo = undefined;
     const returned = proc_pidinfo(pid, proc_pidtbsdinfo, 0, @ptrCast(&info), @sizeOf(ProcBsdInfo));
     const errno_code = darwinThreadErrno();
-    switch (darwinProcPidInfoDisposition(returned, errno_code)) {
+    switch (darwinProcPidInfoDisposition(returned, @sizeOf(ProcBsdInfo), errno_code)) {
         .complete => {},
-        // Both a gone record and an unreadable record leave capture incomplete.
-        // The distinction matters to membership, where unreadable may be live.
+        // `readDarwinUnbound` tells the two apart for a process left unbound.
         .disappeared, .unavailable => return null,
     }
     if (info.pid != @as(u32, @intCast(pid))) return null;
@@ -1050,8 +1141,8 @@ const DarwinProcPidInfoDisposition = enum { complete, disappeared, unavailable }
 /// Classifies libproc's byte count and calling-thread errno without performing
 /// any platform I/O. A zero-byte read proves disappearance only for ESRCH;
 /// EPERM and every other errno may describe a live but unreadable process.
-fn darwinProcPidInfoDisposition(returned: c_int, errno_code: posix.E) DarwinProcPidInfoDisposition {
-    if (returned == @sizeOf(ProcBsdInfo)) return .complete;
+fn darwinProcPidInfoDisposition(returned: c_int, size: c_int, errno_code: posix.E) DarwinProcPidInfoDisposition {
+    if (returned == size) return .complete;
     if (returned == 0 and errno_code == .SRCH) return .disappeared;
     return .unavailable;
 }
@@ -1091,14 +1182,18 @@ fn darwinSignalResult(identity: ProcessIdentity, signal: u8, success: TargetResu
 }
 
 fn darwinAbsentIdentityResult(pid: posix.pid_t) TargetResult {
-    // proc_pidinfo reports several expected OS failures as a short read. A
-    // signal-zero probe recovers the important distinction without granting
-    // signal authorization to a bare PID: this only diagnoses why identity
-    // revalidation could not complete.
-    return switch (signalResultFromErrno(posix.errno(posix.system.kill(pid, 0)), 0)) {
-        .live => .{ .unexpected_errno = .IO },
-        else => |result| result,
-    };
+    const disappeared = readDarwinUnbound(pid) == null;
+    // The signal-zero probe grants no signal authorization to a bare PID: it
+    // only diagnoses why identity revalidation could not complete.
+    const probe = signalResultFromErrno(posix.errno(posix.system.kill(pid, 0)), 0);
+    return classifyDarwinAbsentIdentity(disappeared, probe);
+}
+
+/// macOS accepts signal zero for a zombie although no live process holds its
+/// PID, so an established disappearance outranks the probe.
+fn classifyDarwinAbsentIdentity(disappeared: bool, probe: TargetResult) TargetResult {
+    if (disappeared) return .gone;
+    return if (probe == .live) .{ .unexpected_errno = .IO } else probe;
 }
 
 fn testRecord(pid: posix.pid_t, start: u128, ppid: posix.pid_t, pgid: posix.pid_t) ProcessRecord {
@@ -1123,7 +1218,7 @@ test "closure selects a happy tree and classifies escaped descendants" {
         testBoundRecord(11, 2, 10, 1, 10),
         testBoundRecord(12, 3, 11, 2, 99),
     };
-    var found = try descendantClosure(std.testing.allocator, &table, table[0].identity);
+    var found = try descendantClosure(std.testing.allocator, &table, &.{}, table[0].identity);
     defer found.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), found.records.len);
     try std.testing.expect(found.records[2].isEscaped(10));
@@ -1136,7 +1231,7 @@ test "closure excludes unrelated rows and marks missing ancestry incomplete" {
         testBoundRecord(21, 2, 20, 1, 20),
         testRecord(99, 3, 0, 99),
     };
-    var selected = try descendantClosure(std.testing.allocator, &unrelated, unrelated[0].identity);
+    var selected = try descendantClosure(std.testing.allocator, &unrelated, &.{}, unrelated[0].identity);
     defer selected.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), selected.records.len);
     try std.testing.expect(!selected.incomplete);
@@ -1146,7 +1241,7 @@ test "closure excludes unrelated rows and marks missing ancestry incomplete" {
         testBoundRecord(21, 2, 20, 1, 20),
         testBoundRecord(22, 3, 99, 9, 20),
     };
-    var partial = try descendantClosure(std.testing.allocator, &missing, missing[0].identity);
+    var partial = try descendantClosure(std.testing.allocator, &missing, &.{}, missing[0].identity);
     defer partial.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), partial.records.len);
     try std.testing.expect(partial.incomplete);
@@ -1156,12 +1251,12 @@ test "closure rejects duplicate pid and wrong root identity" {
     const duplicate = [_]ProcessRecord{
         testRecord(30, 1, 0, 30), testBoundRecord(31, 2, 30, 1, 30), testBoundRecord(31, 3, 30, 1, 30),
     };
-    var duplicate_result = try descendantClosure(std.testing.allocator, &duplicate, duplicate[0].identity);
+    var duplicate_result = try descendantClosure(std.testing.allocator, &duplicate, &.{}, duplicate[0].identity);
     defer duplicate_result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), duplicate_result.records.len);
     try std.testing.expect(duplicate_result.incomplete);
 
-    var mismatch = try descendantClosure(std.testing.allocator, &duplicate, .{ .pid = 30, .start_token = 99 });
+    var mismatch = try descendantClosure(std.testing.allocator, &duplicate, &.{}, .{ .pid = 30, .start_token = 99 });
     defer mismatch.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), mismatch.records.len);
     try std.testing.expect(mismatch.incomplete);
@@ -1185,13 +1280,13 @@ test "parent identity binding rejects recycled parent slots" {
             testBoundRecord(20, 9, 10, 1, 10),
             testBoundRecord(30, 3, 20, case.child_parent_start, 77),
         };
-        var closure = try descendantClosure(std.testing.allocator, &table, table[0].identity);
+        var closure = try descendantClosure(std.testing.allocator, &table, &.{}, table[0].identity);
         defer closure.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected_len, closure.records.len);
         try std.testing.expectEqual(case.expected_len != 3, closure.incomplete);
 
         const captured = [_]ProcessRecord{testRecord(10, 1, 0, 10)};
-        var resweep = try resweepDescendants(std.testing.allocator, &captured, &table);
+        var resweep = try resweepDescendants(std.testing.allocator, &captured, &table, &.{});
         defer resweep.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected_len, resweep.records.len);
         try std.testing.expectEqual(case.expected_len != 3, resweep.incomplete);
@@ -1206,7 +1301,7 @@ test "resweep deduplicates exact rows and rejects recycled intermediates" {
         testBoundRecord(42, 3, 41, 2, 77),
         testBoundRecord(42, 3, 41, 2, 77),
     };
-    var result = try resweepDescendants(std.testing.allocator, &captured, &resweep);
+    var result = try resweepDescendants(std.testing.allocator, &captured, &resweep, &.{});
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), result.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 40), result.records[0].identity.pid);
@@ -1219,7 +1314,7 @@ test "resweep deduplicates exact rows and rejects recycled intermediates" {
         testBoundRecord(41, 9, 40, 1, 40),
         testBoundRecord(42, 3, 41, 2, 77),
     };
-    var stale = try resweepDescendants(std.testing.allocator, &captured, &recycled_intermediate);
+    var stale = try resweepDescendants(std.testing.allocator, &captured, &recycled_intermediate, &.{});
     defer stale.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), stale.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 40), stale.records[0].identity.pid);
@@ -1233,7 +1328,7 @@ test "resweep permits a surviving non-root anchor and rejects conflicting rows" 
         testBoundRecord(51, 2, 50, 1, 50),
         testBoundRecord(52, 3, 51, 2, 77),
     };
-    var expanded = try resweepDescendants(std.testing.allocator, &captured, &surviving_child);
+    var expanded = try resweepDescendants(std.testing.allocator, &captured, &surviving_child, &.{});
     defer expanded.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), expanded.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 51), expanded.records[0].identity.pid);
@@ -1246,11 +1341,101 @@ test "resweep permits a surviving non-root anchor and rejects conflicting rows" 
         testBoundRecord(51, 7, 50, 1, 50),
         testBoundRecord(52, 3, 51, 2, 77),
     };
-    var ambiguous = try resweepDescendants(std.testing.allocator, &captured, &conflicting);
+    var ambiguous = try resweepDescendants(std.testing.allocator, &captured, &conflicting, &.{});
     defer ambiguous.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), ambiguous.records.len);
     try std.testing.expectEqual(@as(posix.pid_t, 50), ambiguous.records[0].identity.pid);
     try std.testing.expect(ambiguous.incomplete);
+}
+
+/// The macOS table of an unprivileged Janitor (400) whose child 500 has one
+/// detached child 501. launchd and login belong to root, so their children
+/// cannot be bound either.
+const unprivileged_macos_table = [_]ProcessRecord{
+    testBoundRecord(92, 12, 91, 11, 92),
+    testBoundRecord(400, 40, 300, 30, 400),
+    testBoundRecord(500, 50, 400, 40, 500),
+    testBoundRecord(501, 51, 500, 50, 501),
+};
+const unprivileged_macos_unbound = [_]UnboundProcess{
+    .{ .pid = 1, .ppid = 0 },
+    .{ .pid = 90, .ppid = 1 },
+    .{ .pid = 91, .ppid = 1 },
+    .{ .pid = 200, .ppid = 1 },
+    .{ .pid = 300, .ppid = 200 },
+};
+
+test "processes that cannot be descendants leave discovery complete" {
+    const table = unprivileged_macos_table;
+    const unbound = unprivileged_macos_unbound;
+    var closure = try descendantClosure(std.testing.allocator, &table, &unbound, table[2].identity);
+    defer closure.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(ProcessRecord, table[2..], closure.records);
+    try std.testing.expect(!closure.incomplete);
+
+    var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, &unbound);
+    defer resweep.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(ProcessRecord, table[2..], resweep.records);
+    try std.testing.expect(!resweep.incomplete);
+}
+
+test "a possible descendant that could not be bound leaves discovery incomplete" {
+    const Case = struct { name: []const u8, unbound: []const UnboundProcess };
+    const cases = [_]Case{
+        .{ .name = "child of another user", .unbound = &.{.{ .pid = 600, .ppid = 500 }} },
+        .{ .name = "grandchild of another user", .unbound = &.{.{ .pid = 600, .ppid = 501 }} },
+        .{ .name = "descendant below another user's child", .unbound = &.{
+            .{ .pid = 601, .ppid = 600 },
+            .{ .pid = 600, .ppid = 500 },
+        } },
+        .{ .name = "withheld parent", .unbound = &.{.{ .pid = 600, .ppid = null }} },
+        .{ .name = "parent missing from the table", .unbound = &.{.{ .pid = 600, .ppid = 777 }} },
+        .{ .name = "links that loop", .unbound = &.{
+            .{ .pid = 600, .ppid = 601 },
+            .{ .pid = 601, .ppid = 600 },
+        } },
+    };
+    const table = unprivileged_macos_table;
+    for (cases) |case| {
+        errdefer std.log.err("possible descendant case failed: {s}", .{case.name});
+        const unbound = try std.mem.concat(
+            std.testing.allocator,
+            UnboundProcess,
+            &.{ &unprivileged_macos_unbound, case.unbound },
+        );
+        defer std.testing.allocator.free(unbound);
+        var closure = try descendantClosure(std.testing.allocator, &table, unbound, table[2].identity);
+        defer closure.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(ProcessRecord, table[2..], closure.records);
+        try std.testing.expect(closure.incomplete);
+
+        var resweep = try resweepDescendants(std.testing.allocator, table[2..], &table, unbound);
+        defer resweep.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(ProcessRecord, table[2..], resweep.records);
+        try std.testing.expect(resweep.incomplete);
+    }
+}
+
+test "resweep covers a captured survivor that init adopted but not its later children" {
+    // Child 500 has exited, so launchd adopted 501 and its record cannot be
+    // bound any more; the target captured before the exit still covers it.
+    const captured = unprivileged_macos_table[2..];
+    const adopted = unprivileged_macos_unbound ++ [_]UnboundProcess{.{ .pid = 501, .ppid = 1 }};
+    var survivor = try resweepDescendants(
+        std.testing.allocator,
+        captured,
+        unprivileged_macos_table[0..2],
+        &adopted,
+    );
+    defer survivor.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), survivor.records.len);
+    try std.testing.expect(!survivor.incomplete);
+
+    const later_child = unprivileged_macos_table[0..2].* ++ [_]ProcessRecord{testBoundRecord(502, 52, 501, 51, 501)};
+    var missed = try resweepDescendants(std.testing.allocator, captured, &later_child, &adopted);
+    defer missed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), missed.records.len);
+    try std.testing.expect(missed.incomplete);
 }
 
 test "linux handle reader rejects a recycled proc entry and accepts an exact handle" {
@@ -1290,7 +1475,7 @@ test "linux handle reader rejects a recycled proc entry and accepts an exact han
     defer drain_rows.deinit(std.testing.allocator);
     try drain_rows.append(std.testing.allocator, root);
     if (rejected) |record| try drain_rows.append(std.testing.allocator, record);
-    var closure = try descendantClosure(std.testing.allocator, drain_rows.items, root.identity);
+    var closure = try descendantClosure(std.testing.allocator, drain_rows.items, &.{}, root.identity);
     defer closure.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), closure.records.len);
 
@@ -1520,13 +1705,25 @@ test "Darwin process enumeration rejects zero libproc counts" {
 }
 
 test "Darwin capture record reads distinguish gone from unavailable" {
-    try std.testing.expectEqual(DarwinProcPidInfoDisposition.disappeared, darwinProcPidInfoDisposition(0, .SRCH));
-    try std.testing.expectEqual(DarwinProcPidInfoDisposition.unavailable, darwinProcPidInfoDisposition(0, .PERM));
-    try std.testing.expectEqual(DarwinProcPidInfoDisposition.unavailable, darwinProcPidInfoDisposition(0, .IO));
+    const size = @sizeOf(ProcBsdInfo);
+    const Disposition = DarwinProcPidInfoDisposition;
+    try std.testing.expectEqual(Disposition.complete, darwinProcPidInfoDisposition(size, size, .SUCCESS));
+    try std.testing.expectEqual(Disposition.disappeared, darwinProcPidInfoDisposition(0, size, .SRCH));
+    try std.testing.expectEqual(Disposition.unavailable, darwinProcPidInfoDisposition(0, size, .PERM));
+    try std.testing.expectEqual(Disposition.unavailable, darwinProcPidInfoDisposition(0, size, .IO));
+    try std.testing.expectEqual(Disposition.unavailable, darwinProcPidInfoDisposition(size - 1, size, .SUCCESS));
+}
+
+test "Darwin reports a zombie as gone and an unreadable live process as unverified" {
+    // Signal zero succeeds for a zombie, and is refused for another user's process.
+    try std.testing.expectEqual(TargetResult.gone, classifyDarwinAbsentIdentity(true, .live));
+    try std.testing.expectEqual(TargetResult.gone, classifyDarwinAbsentIdentity(true, .gone));
     try std.testing.expectEqual(
-        DarwinProcPidInfoDisposition.unavailable,
-        darwinProcPidInfoDisposition(@sizeOf(ProcBsdInfo) - 1, .SUCCESS),
+        TargetResult.permission_denied,
+        classifyDarwinAbsentIdentity(false, .permission_denied),
     );
+    const unverified: TargetResult = .{ .unexpected_errno = .IO };
+    try std.testing.expectEqual(unverified, classifyDarwinAbsentIdentity(false, .live));
 }
 
 /// Writes a `/proc/<pid>/stat` record whose start time (field 22) is `start`.
